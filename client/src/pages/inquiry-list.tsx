@@ -684,10 +684,9 @@ export default function InquiryList() {
     }
 
     return list.sort((a, b) => {
-      // 번호순 정렬일 때는 웹문의/즐겨찾기 상단 고정을 풀어 순수 번호 순서로 본다
+      // 웹문의(온라인)는 아이콘·배경 표시만 하고 상단 고정하지 않음 — 즐겨찾기만 상단 고정.
+      // 번호순 정렬일 때는 즐겨찾기 고정도 풀어 순수 번호 순서로 본다
       if (sortColumn !== "salesNumber") {
-        if (a.isWebInquiry && !b.isWebInquiry) return -1;
-        if (!a.isWebInquiry && b.isWebInquiry) return 1;
         if (a.isFavorite && !b.isFavorite) return -1;
         if (!a.isFavorite && b.isFavorite) return 1;
       }
