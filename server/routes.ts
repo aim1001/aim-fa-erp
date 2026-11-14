@@ -2767,6 +2767,38 @@ export async function registerRoutes(
     }
   });
 
+  // 견적 품목 순서 일괄 변경: ids 순서대로 sort_order 0..n-1 재부여 (섹션 순서 = 첫 등장 순서)
+  app.post("/api/quotations/:id/items/reorder", async (req, res) => {
+    try {
+      const parentQ = await storage.getQuotationWithItems(req.params.id);
+      if (!parentQ) return res.status(404).json({ message: "견적서를 찾을 수 없습니다" });
+      if (parentQ.quotation.status === "sent" || parentQ.quotation.status === "accepted") {
+        return res.status(403).json({ message: "발송/수주 상태의 견적서는 순서를 바꿀 수 없습니다" });
+      }
+      const ids: string[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+      const own = new Set(parentQ.items.map(i => i.id));
+      if (ids.length !== own.size || new Set(ids).size !== ids.length || ids.some(id => !own.has(id))) {
+        return res.status(400).json({ message: "품목 목록이 최신이 아닙니다. 새로고침 후 다시 시도하세요" });
+      }
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        for (let i = 0; i < ids.length; i++) {
+          await client.query(`UPDATE quotation_items SET sort_order = $1 WHERE id = $2 AND quotation_id = $3`, [i, ids[i], req.params.id]);
+        }
+        await client.query("COMMIT");
+      } catch (e) {
+        await client.query("ROLLBACK");
+        throw e;
+      } finally {
+        client.release();
+      }
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
   async function checkQuotationItemLock(itemId: string): Promise<string | null> {
     const result = await pool.query(
       `SELECT q.status FROM quotation_items qi JOIN quotations q ON q.id = qi.quotation_id WHERE qi.id = $1`,

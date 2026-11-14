@@ -12,6 +12,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import {
   FileText, Plus, Trash2, Search, Pencil, Check, X,
   Upload, FileDown, Package, Loader2, Star, Mail, Send, ArrowUpToLine, Copy, Lock,
+  ChevronUp, ChevronDown,
 } from "lucide-react";
 import { queryClient, apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
@@ -310,30 +311,67 @@ function ItemsTab({ quotation, items, onRefresh, isLocked, categoryDiscounts, on
 
   const regularItems = useMemo(() => items.filter(i => !i.isAdjustment), [items]);
 
-  const grouped = useMemo(() => {
+  // 섹션/품목 순서 = sortOrder 순서 (섹션은 첫 등장 순). 견적서 PDF/엑셀 출력과 같은 기준.
+  // 회사 설정 카테고리 순서는 새 섹션이 처음 추가될 때 끼워 넣을 위치로만 쓴다.
+  const sections = useMemo(() => {
+    const sortedItems = [...regularItems].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
     const map = new Map<string, QuotationItem[]>();
-    for (const item of regularItems) {
+    for (const item of sortedItems) {
       const cat = item.category1 || item.category2 || "기타";
       if (!map.has(cat)) map.set(cat, []);
       map.get(cat)!.push(item);
     }
-    // 설정된 순서로 정렬, 없는 카테고리는 뒤에
-    if (categoryOrder.length > 0) {
-      const sorted = new Map<string, QuotationItem[]>();
-      for (const cat of categoryOrder) {
-        if (map.has(cat)) sorted.set(cat, map.get(cat)!);
-      }
-      for (const [cat, val] of Array.from(map.entries())) {
-        if (!sorted.has(cat)) sorted.set(cat, val);
-      }
-      return sorted;
-    }
-    return map;
-  }, [regularItems, categoryOrder]);
+    return Array.from(map.entries());
+  }, [regularItems]);
+
+  const reorderMut = useMutation({
+    mutationFn: (ids: string[]) => apiRequest("POST", `/api/quotations/${quotation.id}/items/reorder`, { ids }),
+    onSuccess: onRefresh,
+    onError: (e: any) => toast({ title: "순서 변경 실패", description: e?.message, variant: "destructive" }),
+  });
+
+  const commitOrder = (secs: [string, QuotationItem[]][]) => {
+    const adjustments = items.filter(i => i.isAdjustment).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+    reorderMut.mutate([...secs.flatMap(([, its]) => its.map(i => i.id)), ...adjustments.map(i => i.id)]);
+  };
+
+  const swap = <T,>(arr: T[], i: number, j: number): T[] => {
+    const next = [...arr];
+    [next[i], next[j]] = [next[j], next[i]];
+    return next;
+  };
+
+  const moveSection = (idx: number, dir: -1 | 1) => {
+    const j = idx + dir;
+    if (j < 0 || j >= sections.length) return;
+    commitOrder(swap(sections, idx, j));
+  };
+
+  const moveItem = (cat: string, idx: number, dir: -1 | 1) => {
+    commitOrder(sections.map(([c, its]) => {
+      const j = idx + dir;
+      if (c !== cat || j < 0 || j >= its.length) return [c, its] as [string, QuotationItem[]];
+      return [c, swap(its, idx, j)] as [string, QuotationItem[]];
+    }));
+  };
+
+  const nextSortOrder = items.reduce((m, i) => Math.max(m, (i.sortOrder ?? 0) + 1), 0);
 
   const addItemMut = useMutation({
-    mutationFn: (body: any) => apiRequest("POST", `/api/quotations/${quotation.id}/items`, body),
-    onSuccess: onRefresh,
+    mutationFn: async (body: any) => (await apiRequest("POST", `/api/quotations/${quotation.id}/items`, body)).json() as Promise<QuotationItem>,
+    onSuccess: (created) => {
+      onRefresh();
+      // 이 견적에 처음 생기는 섹션이면 회사 설정 카테고리 순서에 맞는 자리로 옮긴다
+      const cat = created.category1 || created.category2 || "기타";
+      if (created.isAdjustment || sections.some(([c]) => c === cat)) return;
+      const rank = (c: string) => { const r = categoryOrder.indexOf(c); return r < 0 ? Infinity : r; };
+      if (rank(cat) === Infinity) return;
+      const insertAt = sections.findIndex(([c]) => rank(c) > rank(cat));
+      if (insertAt < 0) return;
+      const next = [...sections];
+      next.splice(insertAt, 0, [cat, [created]]);
+      commitOrder(next);
+    },
     onError: () => toast({ title: "품목 추가 실패", variant: "destructive" }),
   });
 
@@ -359,7 +397,7 @@ function ItemsTab({ quotation, items, onRefresh, isLocked, categoryDiscounts, on
       unitPrice: masterItem.salesPrice || 0,
       category1: masterItem.category1 || "",
       category2: masterItem.category2 || "",
-      sortOrder: items.length,
+      sortOrder: nextSortOrder,
     });
   };
 
@@ -402,11 +440,11 @@ function ItemsTab({ quotation, items, onRefresh, isLocked, categoryDiscounts, on
                 {usd && <th className="px-2 py-1.5 text-right w-20">단가($)</th>}
                 <th className="px-2 py-1.5 text-right w-24">{usd ? "금액($)" : "금액"}</th>
                 <th className="px-2 py-1.5 text-center w-14">마진</th>
-                <th className="px-2 py-1.5 w-10"></th>
+                <th className="px-2 py-1.5 w-16"></th>
               </tr>
             </thead>
             <tbody>
-              {Array.from(grouped).flatMap(([cat, catItems]) => {
+              {sections.flatMap(([cat, catItems], secIdx) => {
                 const catSubtotal = catItems.reduce((s, i) => s + (i.amount || 0), 0);
                 const catSubtotalUsd = Math.round(catItems.reduce((s, i) => s + num(i.amountFx), 0) * 100) / 100;
                 const catCostTotal = catItems.reduce((s, i) => s + ((i.costPrice || 0) * i.quantity), 0);
@@ -425,7 +463,25 @@ function ItemsTab({ quotation, items, onRefresh, isLocked, categoryDiscounts, on
                     <td colSpan={colCount} className="px-3 py-2">
                       {/* 1줄: 카테고리명 + 네고율 입력 */}
                       <div className="flex items-center justify-between mb-1.5">
-                        <span className="font-bold text-sm">{cat}</span>
+                        <div className="flex items-center gap-1.5">
+                          {!isLocked && sections.length > 1 && (
+                            <div className="flex items-center">
+                              <Button size="sm" variant="ghost" className="h-5 w-5 p-0" title="섹션 위로"
+                                disabled={secIdx === 0 || reorderMut.isPending}
+                                data-testid={`button-section-up-${cat}`}
+                                onClick={() => moveSection(secIdx, -1)}>
+                                <ChevronUp className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button size="sm" variant="ghost" className="h-5 w-5 p-0" title="섹션 아래로"
+                                disabled={secIdx === sections.length - 1 || reorderMut.isPending}
+                                data-testid={`button-section-down-${cat}`}
+                                onClick={() => moveSection(secIdx, 1)}>
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          )}
+                          <span className="font-bold text-sm">{cat}</span>
+                        </div>
                         <div className="flex items-center gap-1.5">
                           <span className="text-xs text-muted-foreground">네고</span>
                           {!isLocked ? (
@@ -470,7 +526,8 @@ function ItemsTab({ quotation, items, onRefresh, isLocked, categoryDiscounts, on
                   </tr>
                 );
 
-                for (const item of catItems) {
+                for (let itemIdx = 0; itemIdx < catItems.length; itemIdx++) {
+                  const item = catItems[itemIdx];
                   globalIdx++;
                   const margin = usd
                     ? calcMarginRate(item.quantity ? Math.round((item.amount || 0) / item.quantity) : 0, item.costPrice || 0)
@@ -543,9 +600,23 @@ function ItemsTab({ quotation, items, onRefresh, isLocked, categoryDiscounts, on
                           {usd && <td className="px-2 py-1.5 w-20 text-right">{fmtUsd(num(item.unitPriceFx))}</td>}
                           <td className="px-2 py-1.5 w-24 text-right font-medium">{usd ? fmtUsd(num(item.amountFx)) : fmtNum(item.amount)}</td>
                           <td className="px-2 py-1.5 w-14 text-center"><MarginBadge rate={margin} /></td>
-                          <td className="px-1 py-1 w-10">
+                          <td className="px-1 py-1 w-16">
                             {!isLocked && (
                             <div className="flex gap-0.5">
+                              <div className="flex flex-col">
+                                <Button size="sm" variant="ghost" className="h-3 w-5 p-0" title="위로"
+                                  disabled={itemIdx === 0 || reorderMut.isPending}
+                                  data-testid={`button-item-up-${item.id}`}
+                                  onClick={() => moveItem(cat, itemIdx, -1)}>
+                                  <ChevronUp className="h-3 w-3" />
+                                </Button>
+                                <Button size="sm" variant="ghost" className="h-3 w-5 p-0" title="아래로"
+                                  disabled={itemIdx === catItems.length - 1 || reorderMut.isPending}
+                                  data-testid={`button-item-down-${item.id}`}
+                                  onClick={() => moveItem(cat, itemIdx, 1)}>
+                                  <ChevronDown className="h-3 w-3" />
+                                </Button>
+                              </div>
                               <Button size="sm" variant="ghost" className="h-5 w-5 p-0"
                                 data-testid={`button-edit-item-${item.id}`}
                                 onClick={() => {
@@ -788,7 +859,7 @@ function PricingTab({ quotation, items, inquiryId, onRefresh, isLocked, category
       ...(usd ? { unitPrice: 0, unitPriceFx: newAdj.unitPrice } : { unitPrice: newAdj.unitPrice }),
       category1: "추가",
       category2: "",
-      sortOrder: items.length,
+      sortOrder: items.reduce((m, i) => Math.max(m, (i.sortOrder ?? 0) + 1), 0),
       isAdjustment: true,
     });
   };
