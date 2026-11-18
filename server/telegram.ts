@@ -207,6 +207,12 @@ export function notifyPayment(action: string, payment: any): void {
   sendTelegramMessage(lines.join("\n"));
 }
 
+// OneDrive 이상 알림. 연결 끊김/복구는 server/onedrive.ts가, 저장 실패는 폴더를 만들던 호출부가 보낸다.
+export function notifyOnedrive(kind: "연결 끊김" | "연결 복구" | "저장 실패", lines: string[]): void {
+  const icon = kind === "연결 복구" ? "✅" : "⚠️";
+  sendTelegramMessage([`${icon} <b>[OneDrive ${kind}]</b>`, ...lines.filter(Boolean).map(esc)].join("\n"));
+}
+
 export function notifyTask(action: string, task: any, category: string, parentInfo?: string): void {
   const typeLabel = task.taskType === "schedule" ? "일정" : "할일";
   const lines = [

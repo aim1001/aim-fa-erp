@@ -436,6 +436,10 @@ export async function registerRoutes(
       } catch (folderErr: any) {
         console.log("OneDrive 폴더 생성 실패 (수동입력으로 저장):", folderErr.message);
         data.source = "manual";
+        import("./telegram").then(t => t.notifyOnedrive("저장 실패", [
+          `인콰이어리 ${nextNumber} ${data.customerName || ""} — 폴더 없이 저장했습니다.`,
+          `사유: ${folderErr.message}`,
+        ])).catch(() => {});
       }
 
       if (data.customerName) {
@@ -5992,12 +5996,18 @@ export async function registerRoutes(
       const folderPath = `2.공사/${year}`;
       const folders = await listFoldersByPath(folderPath);
 
-      let created = 0, updated = 0, skipped = 0, deleted = 0;
+      let created = 0, updated = 0, skipped = 0;
+      const deleted = 0; // 동기화는 더 이상 프로젝트를 지우지 않는다 (아래 missing 참고)
 
-      const onedriveFolderNames = new Set(folders.map(f => f.name));
+      // 폴더 ID로 먼저 찾는다 — OneDrive에서 폴더 이름을 바꿔도 같은 프로젝트로 인식해 중복이 생기지 않는다.
+      const byFolderId = new Map<string, any>();
+      for (const p of await storage.getProjects()) {
+        if (p.onedriveFolderId) byFolderId.set(p.onedriveFolderId, p);
+      }
+      const seenIds = new Set<string>();
 
       for (const folder of folders) {
-        const existing = await storage.getProjectByFolderName(folder.name);
+        const existing = byFolderId.get(folder.id) ?? await storage.getProjectByFolderName(folder.name);
         const parts = folder.name.split("_");
         const projectNumber = parts[0] || folder.name;
         const customerName = parts[1] || "";
@@ -6009,6 +6019,7 @@ export async function registerRoutes(
           const updateData: any = {
             onedriveFolderId: folder.id,
             onedriveWebUrl: folder.webUrl,
+            folderName: folder.name,
             projectNumber,
             customerName,
             description,
@@ -6018,9 +6029,10 @@ export async function registerRoutes(
             updateData.registrationDate = regDate;
           }
           await storage.updateProject(existing.id, updateData);
+          seenIds.add(existing.id);
           updated++;
         } else {
-          await storage.createProject({
+          const createdProject = await storage.createProject({
             projectNumber,
             customerName,
             description,
@@ -6031,23 +6043,23 @@ export async function registerRoutes(
             status: "active",
             registrationDate: regDate,
           });
+          seenIds.add(createdProject.id);
           created++;
         }
       }
 
-      const existingProjects = await storage.getProjects(year);
-      for (const project of existingProjects) {
-        if (project.folderName && !onedriveFolderNames.has(project.folderName)) {
-          await pool.query(`UPDATE sales_invoices SET project_id = NULL WHERE project_id = $1`, [project.id]);
-          await pool.query(`UPDATE purchase_invoices SET project_id = NULL WHERE project_id = $1`, [project.id]);
-          await pool.query(`UPDATE payments SET project_id = NULL WHERE project_id = $1`, [project.id]);
-          await pool.query(`UPDATE bank_transactions SET matched_project_id = NULL WHERE matched_project_id = $1`, [project.id]);
-          await storage.deleteProject(project.id);
-          deleted++;
-        }
-      }
+      // OneDrive에 폴더가 안 보이는 프로젝트는 지우지 않고 알려만 준다.
+      // (예전에는 여기서 프로젝트를 삭제하고 계산서·수금·은행매칭 연결까지 끊었다 — 연결이 끊긴 동안
+      //  폴더 없이 만들어진 프로젝트가 동기화 한 번에 사라질 수 있었다. 정말 지울 건은 프로젝트 화면에서 삭제한다.)
+      // 해외 프로젝트는 2.공사/해외/{연도}에 있어 이 목록에 없는 것이 정상이므로 제외.
+      const missing = (await storage.getProjects(year))
+        .filter(p => p.folderName && !seenIds.has(p.id) && p.region !== "overseas")
+        .map(p => p.projectNumber || p.folderName || "");
+      const missingNote = missing.length
+        ? `, OneDrive에 폴더 없음 ${missing.length}건(삭제하지 않음: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? " 외" : ""})`
+        : "";
 
-      res.json({ message: `동기화 완료: ${created}건 생성, ${updated}건 갱신, ${deleted}건 삭제`, created, updated, deleted, skipped, total: folders.length });
+      res.json({ message: `동기화 완료: ${created}건 생성, ${updated}건 갱신${missingNote}`, created, updated, deleted, skipped, missing, total: folders.length });
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -6240,22 +6252,21 @@ export async function registerRoutes(
       let onedriveFolderId: string | null = null;
       let onedriveWebUrl: string | null = null;
       try {
-        const { ensureFolderByPath } = await import("./onedrive");
+        const { ensureFolderByPath, getFolderWebUrl } = await import("./onedrive");
         const folderPath = overseas ? `2.공사/해외/${year}/${safeName}` : `2.공사/${year}/${safeName}`;
         onedriveFolderId = await ensureFolderByPath(folderPath);
-        if (onedriveFolderId) {
-          const { getAccessToken, DRIVE_ID } = await import("./onedrive");
-          const token = await getAccessToken();
-          const folderRes = await fetch(`https://graph.microsoft.com/v1.0/drives/${DRIVE_ID}/items/${onedriveFolderId}`, {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          if (folderRes.ok) {
-            const folderData = await folderRes.json() as any;
-            onedriveWebUrl = folderData.webUrl || null;
-          }
+        // 링크 조회가 실패해도 폴더 ID는 살린다 (링크는 프로젝트 동기화 때 다시 채워진다)
+        try {
+          onedriveWebUrl = (await getFolderWebUrl(onedriveFolderId)) || null;
+        } catch (urlErr: any) {
+          console.log(`OneDrive 프로젝트 폴더 링크 조회 실패 (전환은 계속): ${urlErr.message}`);
         }
       } catch (driveErr: any) {
         console.log(`OneDrive 프로젝트 폴더 생성 실패 (전환은 계속): ${driveErr.message}`);
+        import("./telegram").then(t => t.notifyOnedrive("저장 실패", [
+          `프로젝트 ${projectNumber} ${customerName} — 폴더 없이 전환했습니다.`,
+          `사유: ${driveErr.message}`,
+        ])).catch(() => {});
       }
 
       const project = await storage.createProject({
@@ -7404,6 +7415,10 @@ export async function registerRoutes(
         await uploadFileToFolder(folderId, "info.json", Buffer.from(JSON.stringify(infoData, null, 2)));
       } catch (folderErr: any) {
         console.log(`OneDrive 발주 폴더 생성 실패 (발주 생성은 계속): ${folderErr.message}`);
+        import("./telegram").then(t => t.notifyOnedrive("저장 실패", [
+          `발주 ${order.orderNumber || ""} ${order.vendor || ""} — OneDrive 폴더·info.json 저장에 실패했습니다.`,
+          `사유: ${folderErr.message}`,
+        ])).catch(() => {});
       }
 
       const updated = await storage.getPurchaseOrder(order.id);
@@ -7739,51 +7754,73 @@ export async function registerRoutes(
       if (!year) return res.status(400).json({ message: "year required" });
 
       const basePath = `2.공사/${year}/발주서`;
-      let created = 0, updated = 0, deleted = 0;
-      const allFolderNames = new Set<string>();
+      let created = 0, updated = 0;
+      const deleted = 0; // 동기화는 더 이상 발주를 지우지 않는다 (아래 missing 참고)
+      let totalFolders = 0;
+
+      // 폴더 ID로 먼저 찾는다 — OneDrive에서 폴더 이름을 바꾸거나 수입/입고완료로 옮겨도 같은 발주로 인식한다.
+      const byFolderId = new Map<string, any>();
+      for (const o of await storage.getPurchaseOrders()) {
+        if (o.onedriveFolderId) byFolderId.set(o.onedriveFolderId, o);
+      }
+      const seenIds = new Set<string>();
 
       async function syncFolders(path: string, status: string) {
+        let folders;
         try {
-          const folders = await listFoldersByPath(path);
-          for (const folder of folders) {
-            if (folder.name === "수입" || folder.name === "입고완료") continue;
-            const folderKey = `${status}::${folder.name}`;
-            allFolderNames.add(folderKey);
-
-            const existing = await storage.getPurchaseOrderByFolderName(folderKey);
-            const parts = folder.name.split("_");
-            const orderNumber = parts[0] || folder.name;
-            const vendor = parts[1] || "";
-            const description = parts.slice(2).join("_") || "";
-
-            if (existing) {
-              await storage.updatePurchaseOrder(existing.id, {
-                onedriveFolderId: folder.id,
-                onedriveWebUrl: folder.webUrl,
-                orderNumber,
-                vendor,
-                description,
-                year,
-                status,
-              });
-              updated++;
-            } else {
-              await storage.createPurchaseOrder({
-                orderNumber,
-                vendor,
-                description,
-                year,
-                status,
-                folderName: folderKey,
-                onedriveFolderId: folder.id,
-                onedriveWebUrl: folder.webUrl,
-                receivingCompleted: status === "입고완료",
-              });
-              created++;
-            }
-          }
+          folders = await listFoldersByPath(path);
         } catch (e: any) {
-          console.log(`[purchase-orders/sync] Folder not found: ${path} - ${e.message}`);
+          // 그 해에 수입/입고완료 폴더가 없는 것은 정상. 그 밖의 실패(연결 끊김 등)는 동기화를 중단시킨다.
+          if (e.statusCode === 404) {
+            console.log(`[purchase-orders/sync] Folder not found: ${path}`);
+            return;
+          }
+          throw e;
+        }
+        for (const folder of folders) {
+          if (folder.name === "수입" || folder.name === "입고완료") continue;
+          totalFolders++;
+          const folderKey = `${status}::${folder.name}`;
+
+          const existing = byFolderId.get(folder.id) ?? await storage.getPurchaseOrderByFolderName(folderKey);
+          const parts = folder.name.split("_");
+          const orderNumber = parts[0] || folder.name;
+          const vendor = parts[1] || "";
+          const description = parts.slice(2).join("_") || "";
+
+          if (existing) {
+            // 상태는 폴더가 OneDrive에서 실제로 다른 위치로 옮겨졌을 때만 따라간다.
+            // ERP에서 입고일을 넣어 '입고완료'가 된 발주는 폴더가 '일반' 위치에 그대로 있으므로,
+            // 폴더 위치로 상태를 덮어쓰면 입고완료가 '일반'으로 되돌아간다.
+            const storedLocation = existing.folderName ? existing.folderName.split("::")[0] : null;
+            const moved = storedLocation !== null && storedLocation !== status;
+            await storage.updatePurchaseOrder(existing.id, {
+              onedriveFolderId: folder.id,
+              onedriveWebUrl: folder.webUrl,
+              folderName: folderKey,
+              orderNumber,
+              vendor,
+              description,
+              year,
+              ...(moved ? { status } : {}),
+            });
+            seenIds.add(existing.id);
+            updated++;
+          } else {
+            const createdOrder = await storage.createPurchaseOrder({
+              orderNumber,
+              vendor,
+              description,
+              year,
+              status,
+              folderName: folderKey,
+              onedriveFolderId: folder.id,
+              onedriveWebUrl: folder.webUrl,
+              receivingCompleted: status === "입고완료",
+            });
+            seenIds.add(createdOrder.id);
+            created++;
+          }
         }
       }
 
@@ -7791,21 +7828,19 @@ export async function registerRoutes(
       await syncFolders(`${basePath}/수입`, "수입");
       await syncFolders(`${basePath}/입고완료`, "입고완료");
 
-      const existingOrders = await storage.getPurchaseOrders(year);
-      const { purchaseOrderInvoiceLinks: poLinks } = await import("@shared/schema");
-      const { db: dbInst } = await import("./db");
-      const { eq: eqOp } = await import("drizzle-orm");
-      for (const order of existingOrders) {
-        if (order.folderName && !allFolderNames.has(order.folderName)) {
-          await dbInst.delete(poLinks).where(eqOp(poLinks.purchaseOrderId, order.id));
-          await storage.deletePurchaseOrder(order.id);
-          deleted++;
-        }
-      }
+      // OneDrive에 폴더가 안 보이는 발주는 지우지 않고 알려만 준다.
+      // (예전에는 여기서 발주를 삭제했고, 폴더 목록 조회 실패까지 "폴더 없음"으로 삼켜서
+      //  연결이 끊긴 채 동기화하면 그해 발주가 전부 지워질 수 있었다. 정말 지울 건은 발주 화면에서 삭제한다.)
+      const missing = (await storage.getPurchaseOrders(year))
+        .filter(o => o.folderName && !seenIds.has(o.id))
+        .map(o => o.orderNumber || o.folderName || "");
+      const missingNote = missing.length
+        ? `, OneDrive에 폴더 없음 ${missing.length}건(삭제하지 않음: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? " 외" : ""})`
+        : "";
 
       res.json({
-        message: `동기화 완료: ${created}건 생성, ${updated}건 갱신, ${deleted}건 삭제`,
-        created, updated, deleted, total: allFolderNames.size,
+        message: `동기화 완료: ${created}건 생성, ${updated}건 갱신${missingNote}`,
+        created, updated, deleted, missing, total: totalFolders,
       });
     } catch (err: any) {
       res.status(500).json({ message: err.message });

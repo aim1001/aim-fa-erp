@@ -102,6 +102,19 @@ export async function buildDailyReport(): Promise<string> {
   lines.push(`📊 <b>일일 보고 (${today})</b>`);
   lines.push("");
 
+  // ── OneDrive 연결 — 끊겨 있는 동안은 매일 상기 (끊기는 순간의 알림은 server/onedrive.ts가 따로 보낸다) ──
+  try {
+    const { checkConnectionStatus } = await import("./onedrive");
+    const od = await checkConnectionStatus();
+    if (!od.connected) {
+      lines.push(`⚠️ <b>OneDrive 연결 끊김</b> — ${esc(od.message)}`);
+      lines.push("  └ ERP 설정 → OneDrive 탭에서 다시 연결해 주세요.");
+      lines.push("");
+    }
+  } catch {
+    // 상태 확인 실패는 보고서를 막지 않는다
+  }
+
   // ── 미발행 계산서 (발행지연 먼저, 그 외 미발행도 함께 목록) ──
   lines.push(`🧾 <b>미발행 계산서</b> ${unissued.length}건 / ${won(unissuedTotal)}원`);
   if (unissued.length === 0) {

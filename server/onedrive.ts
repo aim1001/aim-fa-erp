@@ -1,4 +1,5 @@
 import { storage } from "./storage";
+import { notifyOnedrive } from "./telegram";
 
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
 const OAUTH_AUTHORITY = 'https://login.microsoftonline.com/common';
@@ -8,6 +9,38 @@ const SCOPES = 'openid profile email offline_access Files.ReadWrite.All User.Rea
 
 let cachedAccessToken: string | null = null;
 let cachedTokenExpiry: number = 0;
+
+// ── 연결 이상 알림 ──
+// OneDrive 실패는 호출부 대부분이 로그만 남기고 넘어가서(폴더 없이 저장 계속) 끊겨도 아무도 모른다.
+// 그래서 인증 단계의 실패는 여기서 직접 텔레그램으로 알린다. 정상→이상으로 바뀔 때 한 번, 복구되면 한 번.
+const SOFT_FAILURE_THRESHOLD = 3; // 일시 오류(5xx·네트워크)는 연속 3번부터 이상으로 본다
+let softFailures = 0;
+let alertedReason: string | null = null;
+
+function sendConnectionAlert(kind: "연결 끊김" | "연결 복구", lines: string[]): void {
+  // 로컬 개발 서버는 Azure 설정이 없어 갱신이 늘 실패하므로 알리지 않는다
+  if (process.env.NODE_ENV === 'development') return;
+  notifyOnedrive(kind, lines);
+}
+
+function reportAuthFailure(reason: string, definitive: boolean): void {
+  console.error(`[OneDrive] 인증 실패${definitive ? '' : ' (일시 오류일 수 있음)'}: ${reason}`);
+  if (!definitive && ++softFailures < SOFT_FAILURE_THRESHOLD) return;
+  if (alertedReason !== null) return;
+  alertedReason = reason;
+  sendConnectionAlert("연결 끊김", [
+    `사유: ${reason}`,
+    'ERP 설정 → OneDrive 탭에서 상태를 확인하고 다시 연결해 주세요.',
+    '끊긴 동안 만든 인콰이어리·프로젝트·발주는 폴더 없이 저장됩니다.',
+  ]);
+}
+
+function reportAuthOk(): void {
+  softFailures = 0;
+  if (alertedReason === null) return;
+  alertedReason = null;
+  sendConnectionAlert("연결 복구", ['OneDrive 연결이 정상으로 돌아왔습니다.']);
+}
 
 function getOAuthConfig() {
   const clientId = process.env.AZURE_CLIENT_ID;
@@ -97,6 +130,7 @@ export async function exchangeCodeForTokens(code: string, host?: string): Promis
 
   cachedAccessToken = data.access_token;
   cachedTokenExpiry = expiresAt.getTime();
+  reportAuthOk();
 
   return {
     accessToken: data.access_token,
@@ -107,13 +141,25 @@ export async function exchangeCodeForTokens(code: string, host?: string): Promis
   };
 }
 
+const NOT_CONNECTED_MESSAGE = 'OneDrive가 연결되지 않았습니다. OneDrive 연결 버튼을 눌러 주세요.';
+
+// 갱신에 실패해도 저장된 토큰은 지우지 않는다. 지우는 것은 사용자가 누르는 "연결 해제"뿐.
+// (예전에는 실패 한 번에 토큰을 지워서, Microsoft 쪽 일시 오류나 설정이 다른 PC의 개발 서버가
+//  운영 DB의 연결을 끊어 버릴 수 있었다. 진짜로 만료된 토큰이라면 남겨 둬도 재연결 때 덮어써진다.)
 async function refreshAccessToken(): Promise<string> {
   const tokenRecord = await storage.getOnedriveToken();
   if (!tokenRecord || !tokenRecord.refreshToken) {
-    throw new Error('OneDrive가 연결되지 않았습니다. OneDrive 연결 버튼을 눌러 주세요.');
+    reportAuthFailure('저장된 연결 정보가 없습니다', true);
+    throw new Error(NOT_CONNECTED_MESSAGE);
   }
 
-  const { clientId, clientSecret } = getOAuthConfig();
+  let clientId: string, clientSecret: string;
+  try {
+    ({ clientId, clientSecret } = getOAuthConfig());
+  } catch (err: any) {
+    reportAuthFailure(err.message, true);
+    throw err;
+  }
 
   const body = new URLSearchParams({
     client_id: clientId,
@@ -123,19 +169,39 @@ async function refreshAccessToken(): Promise<string> {
     scope: SCOPES,
   });
 
-  const res = await fetch(OAUTH_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
+  let res: Response;
+  try {
+    res = await fetch(OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+  } catch (err: any) {
+    reportAuthFailure(`Microsoft 로그인 서버에 연결하지 못했습니다 (${err.message})`, false);
+    throw new Error('OneDrive 토큰 갱신에 실패했습니다 (네트워크 오류). 잠시 후 다시 시도해 주세요.');
+  }
 
   if (!res.ok) {
     const errBody = await res.text();
     console.error('[OneDrive OAuth] 토큰 갱신 실패:', errBody);
-    await storage.deleteOnedriveToken();
     cachedAccessToken = null;
     cachedTokenExpiry = 0;
-    throw new Error('OneDrive 토큰이 만료되었습니다. OneDrive를 다시 연결해 주세요.');
+
+    let errJson: any = null;
+    try { errJson = JSON.parse(errBody); } catch { /* JSON이 아닌 응답(게이트웨이 오류 등) */ }
+    const code: string = errJson?.error || `HTTP ${res.status}`;
+    const desc: string = String(errJson?.error_description || '').split(/\r?\n/)[0].slice(0, 200);
+    const needsRelogin = ['invalid_grant', 'interaction_required', 'consent_required'].includes(code);
+    const appMisconfigured = ['invalid_client', 'unauthorized_client'].includes(code);
+    reportAuthFailure(desc ? `${code} — ${desc}` : code, needsRelogin || appMisconfigured);
+
+    if (needsRelogin) {
+      throw new Error(`OneDrive 로그인이 만료되었습니다 (${code}). OneDrive를 다시 연결해 주세요.`);
+    }
+    if (appMisconfigured) {
+      throw new Error(`Azure 앱 설정 문제로 OneDrive 토큰을 갱신하지 못했습니다 (${code}). Client ID/Secret(만료 여부)을 확인해 주세요.`);
+    }
+    throw new Error(`OneDrive 토큰 갱신에 일시적으로 실패했습니다 (${code}). 잠시 후 다시 시도해 주세요.`);
   }
 
   const data = await res.json();
@@ -163,7 +229,8 @@ async function getAccessToken(): Promise<string> {
 
   const tokenRecord = await storage.getOnedriveToken();
   if (!tokenRecord) {
-    throw new Error('OneDrive가 연결되지 않았습니다. OneDrive 연결 버튼을 눌러 주세요.');
+    reportAuthFailure('저장된 연결 정보가 없습니다', true);
+    throw new Error(NOT_CONNECTED_MESSAGE);
   }
 
   if (tokenRecord.expiresAt.getTime() > Date.now() + 60000) {
@@ -218,7 +285,8 @@ async function graphFetchDirect(path: string, token: string, options?: {
   select?: string;
 }): Promise<any> {
   const method = options?.method || 'GET';
-  let url = `${GRAPH_BASE}${path}`;
+  // 목록 다음 페이지(@odata.nextLink)는 전체 주소로 온다
+  let url = path.startsWith('https://') ? path : `${GRAPH_BASE}${path}`;
 
   if (options?.select) {
     const separator = url.includes('?') ? '&' : '?';
@@ -272,12 +340,15 @@ async function graphCallWithRetry<T>(
 ): Promise<T> {
   const token = await getAccessToken();
   try {
-    return await operationFactory(token);
+    const result = await operationFactory(token);
+    reportAuthOk();
+    return result;
   } catch (firstErr: any) {
     const classified = firstErr.graphError || classifyGraphError(firstErr.statusCode || 0, firstErr);
     console.warn(`[OneDrive] ${operationName} 실패 (1차): type=${classified.type}, code=${classified.code}`);
 
     if (classified.needsReconnect) {
+      reportAuthFailure(`${classified.code} — ${classified.message}`, true);
       throw new Error(`OneDrive 재연결 필요 (${classified.type}): ${classified.message}`);
     }
 
@@ -289,20 +360,50 @@ async function graphCallWithRetry<T>(
     if (classified.type === 'token_expired' || classified.type === 'token_invalid') {
       console.log(`[OneDrive] 토큰 문제로 갱신 후 재시도 (${classified.type})`);
       resetTokenCache();
+      // 갱신이 실패하면 사유가 담긴 오류가 그대로 올라간다. 저장된 토큰은 지우지 않는다.
+      const freshToken = await refreshAccessToken();
       try {
-        const freshToken = await refreshAccessToken();
-        return await operationFactory(freshToken);
+        const result = await operationFactory(freshToken);
+        reportAuthOk();
+        return result;
       } catch (retryErr: any) {
-        const retryClassified = retryErr.graphError || classifyGraphError(retryErr.statusCode || 0, retryErr);
-        if (retryClassified.needsReconnect || retryClassified.type === 'token_invalid') {
-          await storage.deleteOnedriveToken();
-          throw new Error('OneDrive 토큰이 만료되었습니다. OneDrive를 다시 연결해 주세요.');
+        if (retryErr.statusCode === 401) {
+          reportAuthFailure(`방금 갱신한 토큰도 거부되었습니다 (${retryErr.message})`, false);
         }
         throw retryErr;
       }
     }
 
     throw firstErr;
+  }
+}
+
+// 폴더 하위 목록 전체를 가져온다. Graph는 한 번에 200개까지만 주므로 @odata.nextLink를 끝까지 따라간다.
+// (첫 페이지만 읽으면 폴더가 200개를 넘는 순간 뒤쪽 폴더가 "없는 것"으로 보인다)
+async function listAllChildren(apiPath: string, select: string, operationName: string): Promise<any[]> {
+  const items: any[] = [];
+  let page: any = await graphCallWithRetry(
+    (token) => graphFetchDirect(apiPath, token, { select }),
+    operationName
+  );
+  for (;;) {
+    items.push(...(page.value || []));
+    const next: string | undefined = page['@odata.nextLink'];
+    if (!next) break;
+    // 토큰을 실어 보내므로 Graph 주소가 아니면 따라가지 않는다
+    if (!next.startsWith('https://graph.microsoft.com/')) {
+      throw new Error(`OneDrive 목록의 다음 페이지 주소가 올바르지 않습니다 (${operationName})`);
+    }
+    page = await graphCallWithRetry((token) => graphFetchDirect(next, token), operationName);
+  }
+  return items;
+}
+
+function safeAuthUrl(host?: string): string | undefined {
+  try {
+    return getAuthUrl(host);
+  } catch {
+    return undefined; // Azure 설정이 없는 환경(로컬)
   }
 }
 
@@ -317,16 +418,19 @@ export async function checkConnectionStatus(host?: string): Promise<{
   try {
     const tokenRecord = await storage.getOnedriveToken();
     if (!tokenRecord) {
+      reportAuthFailure('저장된 연결 정보가 없습니다', true);
       return {
         connected: false,
         message: 'OneDrive가 연결되지 않았습니다.',
         errorType: 'not_configured',
-        authUrl: getAuthUrl(host),
+        authUrl: safeAuthUrl(host),
       };
     }
 
-    const token = await getAccessToken();
-    const me = await graphFetchDirect('/me', token, { select: 'displayName,mail,userPrincipalName' });
+    const me = await graphCallWithRetry(
+      (token) => graphFetchDirect('/me', token, { select: 'displayName,mail,userPrincipalName' }),
+      'checkConnectionStatus'
+    );
 
     return {
       connected: true,
@@ -340,7 +444,7 @@ export async function checkConnectionStatus(host?: string): Promise<{
       connected: false,
       message: err.message || 'OneDrive 연결 확인 실패',
       errorType: 'exception',
-      authUrl: getAuthUrl(host),
+      authUrl: safeAuthUrl(host),
     };
   }
 }
@@ -361,12 +465,9 @@ export interface OneDriveFile {
 }
 
 export async function listRootSalesFolder(): Promise<OneDriveFolder[]> {
-  const result = await graphCallWithRetry(
-    (token) => graphFetchDirect('/me/drive/root:/1.영업:/children', token, { select: 'id,name,webUrl,folder,createdDateTime' }),
-    'listRootSalesFolder'
-  );
+  const children = await listAllChildren('/me/drive/root:/1.영업:/children', 'id,name,webUrl,folder,createdDateTime', 'listRootSalesFolder');
 
-  return (result.value || [])
+  return children
     .filter((item: any) => item.folder)
     .map((item: any) => ({
       id: item.id,
@@ -377,12 +478,9 @@ export async function listRootSalesFolder(): Promise<OneDriveFolder[]> {
 }
 
 export async function listYearFolders(yearFolderName: string): Promise<OneDriveFolder[]> {
-  const result = await graphCallWithRetry(
-    (token) => graphFetchDirect(`/me/drive/root:/1.영업/${yearFolderName}:/children`, token, { select: 'id,name,webUrl,folder,createdDateTime' }),
-    'listYearFolders'
-  );
+  const children = await listAllChildren(`/me/drive/root:/1.영업/${yearFolderName}:/children`, 'id,name,webUrl,folder,createdDateTime', 'listYearFolders');
 
-  return (result.value || [])
+  return children
     .filter((item: any) => item.folder)
     .map((item: any) => ({
       id: item.id,
@@ -442,12 +540,9 @@ export async function createInquiryFolder(yearFolderName: string, folderName: st
 }
 
 export async function listFolderFiles(folderId: string): Promise<OneDriveFile[]> {
-  const result = await graphCallWithRetry(
-    (token) => graphFetchDirect(`/me/drive/items/${folderId}/children`, token, { select: 'id,name,webUrl,size,file' }),
-    'listFolderFiles'
-  );
+  const children = await listAllChildren(`/me/drive/items/${folderId}/children`, 'id,name,webUrl,size,file', 'listFolderFiles');
 
-  return (result.value || [])
+  return children
     .filter((item: any) => item.file)
     .map((item: any) => ({
       id: item.id,
@@ -490,12 +585,9 @@ export async function downloadFile(itemId: string): Promise<Buffer> {
 
 export async function readInfoJson(folderId: string): Promise<Record<string, any> | null> {
   try {
-    const children = await graphCallWithRetry(
-      (token) => graphFetchDirect(`/me/drive/items/${folderId}/children`, token, { select: 'id,name,file' }),
-      'readInfoJson.list'
-    );
+    const children = await listAllChildren(`/me/drive/items/${folderId}/children`, 'id,name,file', 'readInfoJson.list');
 
-    const infoFile = (children.value || []).find(
+    const infoFile = children.find(
       (item: any) => item.file && item.name === '_info.json'
     );
     if (!infoFile) return null;
@@ -551,12 +643,9 @@ export async function uploadFileToFolder(folderId: string, fileName: string, con
 
 export async function listFilesByPath(path: string): Promise<OneDriveFile[]> {
   const encodedPath = encodeURIComponent(path).replace(/%2F/g, '/');
-  const result = await graphCallWithRetry(
-    (token) => graphFetchDirect(`/me/drive/root:/${encodedPath}:/children`, token, { select: 'id,name,webUrl,size,file' }),
-    'listFilesByPath'
-  );
+  const children = await listAllChildren(`/me/drive/root:/${encodedPath}:/children`, 'id,name,webUrl,size,file', 'listFilesByPath');
 
-  return (result.value || [])
+  return children
     .filter((item: any) => item.file)
     .map((item: any) => ({
       id: item.id,
@@ -569,12 +658,9 @@ export async function listFilesByPath(path: string): Promise<OneDriveFile[]> {
 
 export async function listFoldersByPath(path: string): Promise<OneDriveFolder[]> {
   const encodedPath = encodeURIComponent(path).replace(/%2F/g, '/');
-  const result = await graphCallWithRetry(
-    (token) => graphFetchDirect(`/me/drive/root:/${encodedPath}:/children`, token, { select: 'id,name,webUrl,folder,createdDateTime' }),
-    'listFoldersByPath'
-  );
+  const children = await listAllChildren(`/me/drive/root:/${encodedPath}:/children`, 'id,name,webUrl,folder,createdDateTime', 'listFoldersByPath');
 
-  return (result.value || [])
+  return children
     .filter((item: any) => item.folder)
     .map((item: any) => ({
       id: item.id,

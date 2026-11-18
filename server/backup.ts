@@ -85,6 +85,10 @@ export function startBackupCron(): void {
       await runBackup();
     } catch (err: any) {
       log(`[backup] 오류: ${err.message}`, "backup");
+      import("./telegram").then(t => t.notifyOnedrive("저장 실패", [
+        "월별 DB 백업을 OneDrive에 올리지 못했습니다.",
+        `사유: ${err.message}`,
+      ])).catch(() => {});
     }
   }, { timezone: "Asia/Seoul" });
 

@@ -1,4 +1,4 @@
-import { Switch, Route } from "wouter";
+import { Switch, Route, Link } from "wouter";
 import { queryClient, apiRequest } from "./lib/queryClient";
 import { QueryClientProvider, useQuery, useMutation } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
@@ -7,7 +7,7 @@ import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
 import { AppSidebar } from "@/components/app-sidebar";
-import { MessageSquare, Check, Trash2, Inbox } from "lucide-react";
+import { MessageSquare, Check, Trash2, Inbox, AlertTriangle } from "lucide-react";
 import { useState } from "react";
 import NotFound from "@/pages/not-found";
 import MainDashboard from "@/pages/main-dashboard";
@@ -198,6 +198,32 @@ function TelegramMemoButton() {
   );
 }
 
+// OneDrive가 끊기면 인콰이어리·프로젝트·발주가 폴더 없이 조용히 저장되므로 모든 화면 상단에 알린다.
+function OnedriveDisconnectedBanner() {
+  const { data } = useQuery<{ connected: boolean; message: string } | null>({
+    queryKey: ["/api/onedrive/status"],
+    refetchInterval: 5 * 60 * 1000,
+    staleTime: 2 * 60 * 1000,
+  });
+
+  if (!data || data.connected) return null;
+
+  return (
+    <div
+      className="flex items-center gap-2 px-3 py-1.5 text-sm bg-red-50 dark:bg-red-950/30 border-b border-red-300 dark:border-red-800 text-red-800 dark:text-red-300"
+      data-testid="banner-onedrive-disconnected"
+    >
+      <AlertTriangle className="h-4 w-4 shrink-0" />
+      <span className="truncate" title={data.message}>
+        OneDrive 연결이 끊겼습니다. 새 인콰이어리·프로젝트·발주가 폴더 없이 저장됩니다.
+      </span>
+      <Link href="/settings" className="ml-auto underline whitespace-nowrap font-medium" data-testid="link-onedrive-reconnect">
+        설정 → OneDrive에서 다시 연결
+      </Link>
+    </div>
+  );
+}
+
 function AuthenticatedApp() {
   return (
     <SidebarProvider style={sidebarStyle as React.CSSProperties}>
@@ -211,6 +237,7 @@ function AuthenticatedApp() {
               <TelegramMemoButton />
             </div>
           </header>
+          <OnedriveDisconnectedBanner />
           <main className="flex-1 overflow-hidden">
             <Router />
           </main>
