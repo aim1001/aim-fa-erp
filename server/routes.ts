@@ -27,6 +27,7 @@ import { parseExcelCustomerInfo, parseCustomerListFromOneDrive, parseSalesTaxInv
 import { insertItemMasterSchema, insertItemInventorySchema, insertPurchaseItemSchema, insertProjectItemSchema } from "@shared/schema";
 import { normalizeCompanyName } from "@shared/company-name";
 import { num, calcAppliedRate, krwToUsd, usdLineAmount, usdToKrw, toNumericStr, DEFAULT_SAFETY_MARGIN } from "@shared/fx";
+import { computeQuoteTotals, quoteDiscountSnapshot, quoteFinalKrw, isQuoteLocked, parseStoredNego, serializeNego } from "@shared/quotation-totals";
 import type { Quotation, QuotationItem } from "@shared/schema";
 import { regenerateExportPlan, nextExportProjectNumber } from "./export-plan";
 import { calcExportRevenue } from "@shared/export-revenue";
@@ -2605,13 +2606,33 @@ export async function registerRoutes(
         body.safetyMargin = toNumericStr(safety);
         body.appliedRate = baseRate > 0 ? toNumericStr(calcAppliedRate(baseRate, safety), 4) : null;
       }
-      const q = await storage.updateQuotation(req.params.id, body);
+      let q = await storage.updateQuotation(req.params.id, body);
       if (rateChanged && q) await recalcUsdItems(q, existing.items);
+      // 작성중 → 발송/수주로 잠그는 저장이면 그 순간의 할인액을 스냅샷으로 확정
+      if (!isLocked && isQuoteLocked(body.status)) q = (await freezeQuotationSnapshot(req.params.id)) ?? q;
       res.json(q);
     } catch (err: any) {
       res.status(400).json({ message: err.message });
     }
   });
+
+  // 할인 스냅샷 확정: 네고 입력 + 현재 품목으로 할인액을 다시 계산해 discount_value 등에 저장한다.
+  // 잠긴(발송/수주) 견적의 출력·전환 금액은 이 스냅샷을 쓰므로, 잠그는 시점에만 부른다.
+  // 품목 삭제·개정본 복사로 낡은 discount_value가 발송 문서에 실리는 것을 막는다.
+  // 이미 잠긴 견적에는 부르지 말 것(보낸 금액이 바뀐다).
+  async function freezeQuotationSnapshot(quotationId: string) {
+    const cur = await storage.getQuotationWithItems(quotationId);
+    if (!cur) return undefined;
+    const snap = quoteDiscountSnapshot(cur.quotation, cur.items);
+    return storage.updateQuotation(quotationId, {
+      discountType: snap.discountType,
+      discountValue: snap.discountValue,
+      adjustmentAmount: snap.adjustmentAmount,
+      ...(snap.discountValueFx != null ? { discountValueFx: toNumericStr(snap.discountValueFx) } : {}),
+      // 옛 방식(할인율/금액 직접 저장) 견적은 네고 입력으로 옮겨 적어 둔다
+      ...(cur.quotation.categoryDiscounts == null ? { categoryDiscounts: serializeNego(parseStoredNego(cur.quotation)) } : {}),
+    });
+  }
 
   // USD 품목 금액 계산. unitPrice(원화 기준가)에서 USD 단가를 만들고, amount(원화)는 기준환율 환산액으로 맞춘다.
   function computeUsdItem(
@@ -2675,32 +2696,14 @@ export async function registerRoutes(
     }
   });
 
-  // 견적 할인(금액/비율 + 절사단위)을 반영한 최종 공급가액. 공급가 합계(items 합)를 입력으로 받는다.
-  // 프로젝트 전환 총액 · 인콰이어리 판매가(lastQuoteSales) 표시의 단일 기준.
-  function applyQuoteDiscount(
-    supply: number,
-    quotation: { discountType?: string | null; discountValue?: number | null; discountTruncUnit?: string | null; currency?: string | null },
-  ) {
-    if (quotation.currency === "USD") return supply - (quotation.discountValue || 0);
-    const dType = quotation.discountType || "amount";
-    const dVal = quotation.discountValue || 0;
-    const dAmt = dVal > 0 ? (dType === "percent" ? Math.round(supply * dVal / 100) : dVal) : 0;
-    const dUnit = parseInt((quotation.discountTruncUnit as string) || "0") || 0;
-    let afterDiscount = supply - dAmt;
-    if (dUnit > 0 && dAmt > 0) afterDiscount = Math.floor(afterDiscount / dUnit) * dUnit;
-    return afterDiscount;
-  }
-
+  // 견적 할인을 반영한 최종 공급가액(원화)은 quoteFinalKrw()(shared/quotation-totals)가 단일 기준.
+  // 화면·PDF·Excel과 같은 계산이며, 프로젝트 전환 총액 · 인콰이어리 판매가(lastQuoteSales)에 쓴다.
   async function syncQuotationTotalsToInquiry(quotationId: string) {
     const result = await storage.getQuotationWithItems(quotationId);
     if (!result) return null;
     const regularItems = result.items.filter(i => !i.isAdjustment);
-    const adjustmentItems = result.items.filter(i => i.isAdjustment);
-    const regularSales = regularItems.reduce((s, i) => s + (i.amount || 0), 0);
-    const adjustmentSales = adjustmentItems.reduce((s, i) => s + (i.amount || 0), 0);
     // lastQuoteSales/Margin은 견적 할인을 반영한 최종 금액으로 저장 → 전환 시 프로젝트 총액과 일치.
-    const supplyBeforeDiscount = regularSales + adjustmentSales;
-    const totalSales = applyQuoteDiscount(supplyBeforeDiscount, result.quotation);
+    const totalSales = quoteFinalKrw(result.quotation, result.items);
     const totalCost = regularItems.reduce((s, i) => s + ((i.costPrice || 0) * (i.quantity || 1)), 0);
     const totalMargin = totalSales - totalCost;
     await storage.updateInquiry(result.quotation.inquiryId, {
@@ -2897,6 +2900,9 @@ export async function registerRoutes(
 
       const companyInfo = await storage.getCompanySettings();
 
+      // 보내는 금액 = 잠긴 뒤 보이는 금액이 되도록, 첨부 PDF를 만들기 전에 할인 스냅샷을 확정
+      if (!isQuoteLocked(result.quotation.status)) await freezeQuotationSnapshot(req.params.id);
+
       const { generateQuotationPDF } = await import("./quotation-export");
       const pdfBuf = await generateQuotationPDF(req.params.id, inquiry);
 
@@ -3011,6 +3017,8 @@ export async function registerRoutes(
         if (result.quotation.inquiryId !== req.params.id) {
           return res.status(403).json({ message: `견적서 ${qid}는 해당 인콰이어리에 속하지 않습니다` });
         }
+        // 보내는 금액 = 잠긴 뒤 보이는 금액이 되도록, 첨부 PDF를 만들기 전에 할인 스냅샷을 확정
+        if (!isQuoteLocked(result.quotation.status)) await freezeQuotationSnapshot(qid);
         const pdfBuf = await generateQuotationPDF(qid, inquiry);
         const safeNumber = result.quotation.quoteNumber.replace(/[/\\:*?"<>|]/g, "_");
         const safeName = result.quotation.quoteName
@@ -6197,11 +6205,10 @@ export async function registerRoutes(
         if (quots0.length > 0) {
           const quotData0 = await storage.getQuotationWithItems(quots0[quots0.length - 1].id);
           if (quotData0 && quotData0.items.length > 0) {
-            const supply = quotData0.items.reduce((s, i) => s + (i.amount || 0), 0);
-            latestQuoteTotalAmount = applyQuoteDiscount(supply, quotData0.quotation);
+            latestQuoteTotalAmount = quoteFinalKrw(quotData0.quotation, quotData0.items);
             if (quotData0.quotation.currency === "USD") {
               latestQuoteFx = {
-                totalFx: Math.round((quotData0.items.reduce((s, i) => s + num(i.amountFx), 0) - num(quotData0.quotation.discountValueFx)) * 100) / 100,
+                totalFx: computeQuoteTotals(quotData0.quotation, quotData0.items).afterDiscount,
                 baseRate: num(quotData0.quotation.baseRate),
               };
             }

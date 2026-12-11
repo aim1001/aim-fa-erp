@@ -2,6 +2,7 @@
 import ExcelJS from "exceljs";
 import { storage } from "./storage";
 import { num } from "@shared/fx";
+import { computeQuoteTotals } from "@shared/quotation-totals";
 
 async function loadContext(quotationId: string) {
   const result = await storage.getQuotationWithItems(quotationId);
@@ -36,8 +37,10 @@ export async function generateQuotationExcelEn(quotationId: string, inquiry: any
     });
   }
   ws.addRow({});
-  const discount = num(quotation.discountValueFx);
-  const total = Math.round((subtotal - discount) * 100) / 100;
+  // 할인·합계는 화면·PDF와 같은 공용 계산(shared/quotation-totals)
+  const totals = computeQuoteTotals(quotation, items);
+  const discount = totals.actualDiscount;
+  const total = totals.afterDiscount;
   ws.addRow({ label: "Subtotal", total: subtotal });
   if (discount > 0) ws.addRow({ label: "Discount", total: -discount });
   ws.addRow({ label: "Total (USD)", total }).font = { bold: true };

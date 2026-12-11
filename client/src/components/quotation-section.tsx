@@ -1,5 +1,5 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef, type MutableRefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -20,7 +20,13 @@ import type { Quotation, QuotationItem, Inquiry, ItemMaster, CompanySettings } f
 import { useDialogContainer } from "@/hooks/use-dialog-container";
 import { UsdRateBar, parseNum } from "@/components/overseas-quote-editor";
 import { num, fmtUsd } from "@shared/fx";
+import { computeQuoteTotals, parseStoredNego, parseTruncUnit, quoteDiscountSnapshot, serializeNego, type QuoteNego } from "@shared/quotation-totals";
 import { DEFAULT_NOTES_EN } from "@shared/quotation-en";
+
+// 가격 영역(네고·절사)에 아직 저장 안 한 변경이 있으면 저장하는 함수. 저장할 게 없으면 null을 돌려준다.
+// PDF·Excel·OneDrive·이메일·반영은 DB에 저장된 값으로 만들어지므로, 누르기 전에 이걸 먼저 불러 화면 금액과 맞춘다.
+type PricingFlush = () => Promise<void> | null;
+type PricingFlushRef = MutableRefObject<PricingFlush | null>;
 
 function ContactCcPicker({ customerId, currentEmail, onSelect }: {
   customerId: string;
@@ -663,7 +669,7 @@ const FALLBACK_NOTES = `[제외사항]
   대전 이남 80만원
 - 원격 기술지원: 4시간 20만원`;
 
-function PricingTab({ quotation, items, inquiryId, onRefresh, isLocked, categoryDiscounts, totalNegoType, totalNegoValue, onTotalNegoTypeChange, onTotalNegoValueChange }: {
+function PricingTab({ quotation, items, inquiryId, onRefresh, isLocked, categoryDiscounts, totalNegoType, totalNegoValue, onTotalNegoTypeChange, onTotalNegoValueChange, flushRef }: {
   quotation: Quotation;
   items: QuotationItem[];
   inquiryId: string;
@@ -674,6 +680,7 @@ function PricingTab({ quotation, items, inquiryId, onRefresh, isLocked, category
   totalNegoValue: number;
   onTotalNegoTypeChange: (v: "pct" | "amt") => void;
   onTotalNegoValueChange: (v: number) => void;
+  flushRef: PricingFlushRef;
 }) {
   const { data: companySettings } = useQuery<CompanySettings>({
     queryKey: ["/api/company-settings"],
@@ -720,64 +727,24 @@ function PricingTab({ quotation, items, inquiryId, onRefresh, isLocked, category
   const regularItems = useMemo(() => items.filter(i => !i.isAdjustment), [items]);
   const adjustmentItems = useMemo(() => items.filter(i => i.isAdjustment), [items]);
 
-  const regularSubtotal = rnd(regularItems.reduce((s, i) => s + amt(i), 0));
   const totalCost = items.reduce((s, i) => s + ((i.costPrice || 0) * i.quantity), 0);
-  const adjTotal = rnd(adjustmentItems.reduce((s, i) => s + amt(i), 0));
-  const supplyAmount = rnd(regularSubtotal + adjTotal);
 
-  const pricingGrouped = useMemo(() => {
-    const map = new Map<string, typeof regularItems>();
-    for (const item of regularItems) {
-      const cat = item.category1 || item.category2 || "기타";
-      if (!map.has(cat)) map.set(cat, []);
-      map.get(cat)!.push(item);
-    }
-    return map;
-  }, [regularItems]);
+  // 금액은 서버 출력(PDF·Excel·이메일·OneDrive·반영)과 같은 공용 계산(shared/quotation-totals)을 쓴다.
+  // 작성중이면 화면의 네고·절사 입력으로, 발송/수주(잠금)면 발송 때 확정된 스냅샷으로 계산된다.
+  // 옛 견적의 할인율(%)·할인 금액은 parseStoredNego가 전체 네고 입력으로 읽어 온다.
+  const nego: QuoteNego = useMemo(() => ({
+    categoryDiscounts, totalNegoType, totalNegoValue, truncUnit: parseTruncUnit(discountTruncUnit),
+  }), [categoryDiscounts, totalNegoType, totalNegoValue, discountTruncUnit]);
+  const totals = useMemo(() => computeQuoteTotals(quotation, items, nego), [quotation, items, nego]);
+  const { adjTotal, supplyAmount, categoryNegoTotal, totalNegoAmt, afterDiscount, actualDiscount, tax, total } = totals;
 
-  const categoryNegoTotal = useMemo(() => {
-    let total = 0;
-    for (const [cat, catItems] of Array.from(pricingGrouped.entries())) {
-      const pct = categoryDiscounts[cat] || 0;
-      if (pct > 0) {
-        const catSubtotal = catItems.reduce((s: number, i: any) => s + amt(i), 0);
-        total += rnd(catSubtotal * pct / 100);
-      }
-    }
-    return rnd(total);
-  }, [pricingGrouped, categoryDiscounts]);
-
-  const afterCategoryNego = rnd(supplyAmount - categoryNegoTotal);
-
-  const totalNegoAmt = useMemo(() => {
-    if (totalNegoValue <= 0) return 0;
-    if (totalNegoType === "pct") return rnd(afterCategoryNego * totalNegoValue / 100);
-    return rnd(totalNegoValue);
-  }, [afterCategoryNego, totalNegoType, totalNegoValue]);
-
-  // 레거시 견적 할인 복원: 신규 모델은 항상 discountType="amount"로 저장하므로
-  // discountType==="percent"는 옛 견적(할인율 % 저장)의 마커. 네고가 설정되지 않은
-  // 경우에만 적용하고, 저장 시 자연스럽게 amount 모델로 마이그레이션됨.
-  const legacyDiscountAmt = useMemo(() => {
-    if (quotation.discountType !== "percent") return 0;
-    const pct = quotation.discountValue || 0;
-    if (pct <= 0) return 0;
-    if (categoryNegoTotal > 0 || totalNegoAmt > 0) return 0;
-    return Math.round(supplyAmount * pct / 100);
-  }, [quotation.discountType, quotation.discountValue, categoryNegoTotal, totalNegoAmt, supplyAmount]);
-
-  const afterAllNego = rnd(afterCategoryNego - totalNegoAmt - legacyDiscountAmt);
-
-  const afterDiscount = useMemo(() => {
-    const unit = parseInt(discountTruncUnit);
-    if (unit > 0) return Math.floor((afterAllNego + 1e-9) / unit) * unit;
-    return afterAllNego;
-  }, [afterAllNego, discountTruncUnit]);
-
-  const actualDiscount = rnd(supplyAmount - afterDiscount);
-  const discountAmount = actualDiscount;
-  const tax = usd ? 0 : Math.round(afterDiscount * 0.1);
-  const total = afterDiscount + tax;
+  // DB에 저장된 값으로 계산한 금액 = 지금 PDF·Excel을 뽑으면 나갈 금액. 화면과 다르면 아직 저장 안 한 변경이 있는 것.
+  const savedTotals = useMemo(() => computeQuoteTotals(quotation, items), [quotation, items]);
+  const amountsUnsaved = !isLocked && (
+    savedTotals.afterDiscount !== totals.afterDiscount ||
+    savedTotals.discountBeforeTrunc !== totals.discountBeforeTrunc ||
+    savedTotals.truncUnit !== totals.truncUnit
+  );
 
   const autoDeliveryDays = useMemo(() => {
     if (!purchaseItemsData || regularItems.length === 0) return 0;
@@ -829,22 +796,41 @@ function PricingTab({ quotation, items, inquiryId, onRefresh, isLocked, category
     onError: () => toast({ title: "저장 실패", variant: "destructive" }),
   });
 
+  // 금액에 영향을 주는 저장값: 네고 입력(섹션·전체) + 절사 단위 + 그 결과인 할인액 스냅샷.
+  // USD 견적의 discountValue는 원화 환산액 (인콰이어리 판매가·프로젝트 전환용)
+  const pricingPayload = () => {
+    const snap = quoteDiscountSnapshot(quotation, items, nego);
+    return {
+      discountType: snap.discountType,
+      discountValue: snap.discountValue,
+      ...(usd ? { discountValueFx: snap.discountValueFx } : {}),
+      discountTruncUnit,
+      categoryDiscounts: serializeNego(nego),
+      adjustmentAmount: snap.adjustmentAmount,
+    };
+  };
+
   const handleSave = () => {
-    const allDiscounts = totalNegoValue > 0
-      ? { ...categoryDiscounts, ...(totalNegoType === "pct" ? { __total_pct__: totalNegoValue } : { __total_amt__: totalNegoValue }) }
-      : { ...categoryDiscounts };
-    const discountKrw = toKrw(actualDiscount); // USD 견적은 원화 환산액 (인콰이어리 판매가·프로젝트 전환용)
     updateMut.mutate({
       notes,
-      discountType: "amount",
-      discountValue: discountKrw,
-      ...(usd ? { discountValueFx: actualDiscount } : {}),
-      discountTruncUnit,
-      categoryDiscounts: JSON.stringify(allDiscounts),
+      ...pricingPayload(),
       deliveryDays: deliveryDays || null,
-      adjustmentAmount: -discountKrw,
     });
   };
+
+  // 출력 버튼(PDF·Excel·OneDrive·이메일·반영·묶음 발송)이 누르기 직전에 부른다.
+  // 화면 금액이 저장된 금액과 다르면 네고·절사만 먼저 저장해, 화면에 보이는 금액 그대로 나가게 한다.
+  useEffect(() => {
+    flushRef.current = () => {
+      if (!amountsUnsaved) return null;
+      return apiRequest("PATCH", `/api/quotations/${quotation.id}`, pricingPayload()).then(async () => {
+        await queryClient.invalidateQueries({ queryKey: ["/api/quotations", quotation.id] });
+        queryClient.invalidateQueries({ queryKey: ["/api/inquiries", inquiryId, "quotations"] });
+        toast({ title: "변경한 네고·절사를 저장했습니다" });
+      });
+    };
+    return () => { flushRef.current = null; };
+  });
 
   const handleAddAdj = () => {
     if (!newAdj.itemName.trim()) {
@@ -1094,14 +1080,18 @@ function PricingTab({ quotation, items, inquiryId, onRefresh, isLocked, category
         </div>
         )}
 
-        {/* 할인 표시 — 카테고리 네고 or 저장된 discountValue 둘 다 커버 */}
-        {(actualDiscount > 0 || (isLocked && (usd ? num(quotation.discountValueFx) : (quotation.discountValue || 0)) > 0)) && (
+        {/* 할인 표시 — 작성중: 네고·절사로 계산한 할인 / 발송·수주: 발송 때 확정된 할인 */}
+        {actualDiscount > 0 && (
           <div className="flex items-center justify-between text-sm">
             <span className="text-muted-foreground">할인</span>
-            {(() => {
-              const d = actualDiscount > 0 ? actualDiscount : (usd ? num(quotation.discountValueFx) : (quotation.discountValue || 0));
-              return <span className="text-red-500">-{money(d)} ({supplyAmount > 0 ? ((d / supplyAmount) * 100).toFixed(1) : "0"}%){krwOf(d)}</span>;
-            })()}
+            <span className="text-red-500">-{money(actualDiscount)} ({supplyAmount > 0 ? ((actualDiscount / supplyAmount) * 100).toFixed(1) : "0"}%){krwOf(actualDiscount)}</span>
+          </div>
+        )}
+
+        {/* 잠긴 견적인데 발송 때 나간 금액이 네고 설정으로 계산한 금액과 다른 경우 (낡은 할인액으로 발송된 견적) */}
+        {totals.frozen && totals.liveAfterDiscount !== afterDiscount && (
+          <div className="text-xs text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-md px-3 py-2" data-testid="text-frozen-mismatch">
+            발송된 견적서의 최종 공급가액은 {money(afterDiscount)}입니다. 위 네고·절사 설정대로 계산하면 {money(totals.liveAfterDiscount)}이라 서로 다릅니다. 고치려면 복사본을 만들어 다시 보내세요.
           </div>
         )}
 
@@ -1211,12 +1201,13 @@ function addDays(dateStr: string, days: number): string {
   return d.toISOString().split("T")[0];
 }
 
-function QuotationHeaderBar({ quotation, items, inquiry, inquiryId, isLocked }: {
+function QuotationHeaderBar({ quotation, items, inquiry, inquiryId, isLocked, flushRef }: {
   quotation: Quotation;
   items: QuotationItem[];
   inquiry: Inquiry;
   inquiryId: string;
   isLocked?: boolean;
+  flushRef: PricingFlushRef;
 }) {
   const { toast } = useToast();
   const [exporting, setExporting] = useState(false);
@@ -1242,7 +1233,36 @@ function QuotationHeaderBar({ quotation, items, inquiry, inquiryId, isLocked }: 
     onError: () => toast({ title: "저장 실패", variant: "destructive" }),
   });
 
-  const handleSaveHeader = () => {
+  // 화면의 네고·절사에 아직 저장 안 한 변경이 있으면 먼저 저장한다 (없으면 바로 통과). 실패하면 false.
+  // 출력물과 발송 확정 금액은 DB에 저장된 값으로 만들어지므로, 화면 금액과 어긋나지 않게 하기 위함.
+  const flushPricing = async (): Promise<boolean> => {
+    try {
+      await (flushRef.current?.() ?? null);
+      return true;
+    } catch (e: any) {
+      toast({ title: "가격 저장 실패", description: e.message, variant: "destructive" });
+      return false;
+    }
+  };
+
+  // 새 창으로 여는 출력(PDF·Excel). 저장할 변경이 없으면 바로 열고(팝업 차단 방지), 있으면 저장한 뒤 연다.
+  const openOutput = (url: string) => {
+    const pending = flushRef.current?.() ?? null;
+    if (!pending) {
+      window.open(url, "_blank");
+      return;
+    }
+    pending
+      .then(() => {
+        if (!window.open(url, "_blank")) {
+          toast({ title: "변경한 금액을 저장했습니다", description: "브라우저가 새 창을 막았습니다. 버튼을 한 번 더 눌러주세요." });
+        }
+      })
+      .catch((e: any) => toast({ title: "가격 저장 실패", description: e.message, variant: "destructive" }));
+  };
+
+  const handleSaveHeader = async () => {
+    if (!(await flushPricing())) return;
     updateMut.mutate({
       quoteDate,
       validUntil: addDays(quoteDate, 30),
@@ -1256,6 +1276,7 @@ function QuotationHeaderBar({ quotation, items, inquiry, inquiryId, isLocked }: 
   };
 
   const handleExport = async () => {
+    if (!(await flushPricing())) return;
     setExporting(true);
     try {
       const res = await apiRequest("POST", `/api/quotations/${quotation.id}/export`);
@@ -1270,6 +1291,7 @@ function QuotationHeaderBar({ quotation, items, inquiry, inquiryId, isLocked }: 
   };
 
   const openEmailDialog = async () => {
+    if (!(await flushPricing())) return;
     let latestEmail = inquiry.snapshotEmail || "";
     let latestCompanyName = inquiry.snapshotCompanyName || "고객";
     let latestContactName = inquiry.snapshotContactName || "";
@@ -1351,6 +1373,7 @@ function QuotationHeaderBar({ quotation, items, inquiry, inquiryId, isLocked }: 
   };
 
   const handleSyncToInquiry = async () => {
+    if (!(await flushPricing())) return;
     setSyncing(true);
     try {
       const res = await apiRequest("POST", `/api/quotations/${quotation.id}/sync-to-inquiry`);
@@ -1527,7 +1550,7 @@ function QuotationHeaderBar({ quotation, items, inquiry, inquiryId, isLocked }: 
         size="sm"
         variant="outline"
         className="h-7 text-xs"
-        onClick={() => window.open(`/api/quotations/${quotation.id}/download/pdf`, "_blank")}
+        onClick={() => openOutput(`/api/quotations/${quotation.id}/download/pdf`)}
         disabled={items.length === 0}
         data-testid="button-download-pdf"
       >
@@ -1537,7 +1560,7 @@ function QuotationHeaderBar({ quotation, items, inquiry, inquiryId, isLocked }: 
         size="sm"
         variant="outline"
         className="h-7 text-xs"
-        onClick={() => window.open(`/api/quotations/${quotation.id}/download/xlsx`, "_blank")}
+        onClick={() => openOutput(`/api/quotations/${quotation.id}/download/xlsx`)}
         disabled={items.length === 0}
         data-testid="button-download-xlsx"
       >
@@ -1569,10 +1592,11 @@ function QuotationHeaderBar({ quotation, items, inquiry, inquiryId, isLocked }: 
   );
 }
 
-function QuotationDetailInline({ quotationId, inquiryId, inquiry }: {
+function QuotationDetailInline({ quotationId, inquiryId, inquiry, flushRef }: {
   quotationId: string;
   inquiryId: string;
   inquiry: Inquiry;
+  flushRef: PricingFlushRef;
 }) {
   const { data, isLoading } = useQuery<{ quotation: Quotation; items: QuotationItem[] }>({
     queryKey: ["/api/quotations", quotationId],
@@ -1593,22 +1617,11 @@ function QuotationDetailInline({ quotationId, inquiryId, inquiry }: {
 
   useEffect(() => {
     if (quotation) {
-      try {
-        const parsed = JSON.parse((quotation as any).categoryDiscounts || "{}");
-        const { __total_pct__, __total_amt__, ...rest } = parsed;
-        setCategoryDiscounts(rest);
-        if (__total_amt__ > 0) {
-          setTotalNegoType("amt");
-          setTotalNegoValue(__total_amt__);
-        } else {
-          setTotalNegoType("pct");
-          setTotalNegoValue(__total_pct__ || 0);
-        }
-      } catch {
-        setCategoryDiscounts({});
-        setTotalNegoType("pct");
-        setTotalNegoValue(0);
-      }
+      // 저장된 네고 입력을 화면 상태로. 서버 출력도 같은 parseStoredNego로 읽으므로 처음 열었을 때 화면 = 출력.
+      const stored = parseStoredNego(quotation);
+      setCategoryDiscounts(stored.categoryDiscounts);
+      setTotalNegoType(stored.totalNegoType);
+      setTotalNegoValue(stored.totalNegoValue);
     }
   }, [quotation?.id]);
 
@@ -1634,7 +1647,7 @@ function QuotationDetailInline({ quotationId, inquiryId, inquiry }: {
           <span>이 견적서는 {quotation.status === "sent" ? "발송" : "수주"} 상태이므로 편집이 잠겨 있습니다. 사양명은 수정 가능하며, 내용 수정이 필요하면 복사본을 만들어주세요.</span>
         </div>
       )}
-      <QuotationHeaderBar quotation={quotation} items={items} inquiry={inquiry} inquiryId={inquiryId} isLocked={isLocked} />
+      <QuotationHeaderBar quotation={quotation} items={items} inquiry={inquiry} inquiryId={inquiryId} isLocked={isLocked} flushRef={flushRef} />
 
       {quotation.currency === "USD" && <UsdRateBar quotation={quotation} isLocked={isLocked} />}
 
@@ -1660,6 +1673,7 @@ function QuotationDetailInline({ quotationId, inquiryId, inquiry }: {
         totalNegoValue={totalNegoValue}
         onTotalNegoTypeChange={setTotalNegoType}
         onTotalNegoValueChange={setTotalNegoValue}
+        flushRef={flushRef}
       />
     </div>
   );
@@ -1698,21 +1712,9 @@ function BatchEmailDialog({ inquiryId, inquiry, quotationList, open, onOpenChang
     const map = new Map<string, string>();
     if (quotationDetails) {
       for (const detail of quotationDetails) {
-        if (detail.quotation.currency === "USD") {
-          map.set(detail.quotation.id, `$ ${fmtUsd(detail.items.reduce((s, i) => s + num(i.amountFx), 0))}`);
-          continue;
-        }
-        const regularItems = detail.items.filter(i => !i.isAdjustment);
-        const adjItems = detail.items.filter(i => i.isAdjustment);
-        const supply = regularItems.reduce((s, i) => s + (i.amount || 0), 0)
-          + adjItems.reduce((s, i) => s + (i.amount || 0), 0);
-        const dType = detail.quotation.discountType || "amount";
-        const dVal = detail.quotation.discountValue || 0;
-        const dAmt = dVal > 0 ? (dType === "percent" ? Math.round(supply * dVal / 100) : dVal) : 0;
-        const dUnit = parseInt((detail.quotation.discountTruncUnit as string) || "0") || 0;
-        let afterDiscount = supply - dAmt;
-        if (dUnit > 0 && dAmt > 0) afterDiscount = Math.floor(afterDiscount / dUnit) * dUnit;
-        map.set(detail.quotation.id, `${fmtNum(afterDiscount + Math.round(afterDiscount * 0.1))}원`);
+        // 첨부될 PDF와 같은 공용 계산 (합계 = 최종 공급가액 + 부가세, USD는 부가세 없음)
+        const t = computeQuoteTotals(detail.quotation, detail.items);
+        map.set(detail.quotation.id, t.usd ? `$ ${fmtUsd(t.total)}` : `${fmtNum(t.total)}원`);
       }
     }
     return map;
@@ -1888,6 +1890,8 @@ export function QuotationSection({ inquiryId, inquiry }: { inquiryId: string; in
   const { toast } = useToast();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [batchEmailOpen, setBatchEmailOpen] = useState(false);
+  // 열려 있는 견적의 "저장 안 한 네고·절사 먼저 저장" 함수 (PricingTab이 채운다)
+  const pricingFlushRef = useRef<PricingFlush | null>(null);
 
   const { data: quotationList = [], isLoading } = useQuery<Quotation[]>({
     queryKey: ["/api/inquiries", inquiryId, "quotations"],
@@ -2029,7 +2033,16 @@ export function QuotationSection({ inquiryId, inquiry }: { inquiryId: string; in
           <Button
             size="sm"
             variant="outline"
-            onClick={() => setBatchEmailOpen(true)}
+            onClick={async () => {
+              // 열려 있는 견적에 저장 안 한 네고·절사가 있으면 먼저 저장 (첨부 PDF는 저장된 값으로 만들어짐)
+              try {
+                await (pricingFlushRef.current?.() ?? null);
+              } catch (e: any) {
+                toast({ title: "가격 저장 실패", description: e.message, variant: "destructive" });
+                return;
+              }
+              setBatchEmailOpen(true);
+            }}
             data-testid="button-batch-email"
           >
             <Mail className="h-3 w-3 mr-1" />묶음 발송
@@ -2058,6 +2071,7 @@ export function QuotationSection({ inquiryId, inquiry }: { inquiryId: string; in
           quotationId={selectedId}
           inquiryId={inquiryId}
           inquiry={inquiry}
+          flushRef={pricingFlushRef}
         />
       )}
     </div>

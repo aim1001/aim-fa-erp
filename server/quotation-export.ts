@@ -7,6 +7,7 @@ import { uploadFileToFolder } from "./onedrive";
 import type { QuotationItem } from "@shared/schema";
 import { generateQuotationExcelEn } from "./quotation-export-en";
 import { num, fmtUsd } from "@shared/fx";
+import { computeQuoteTotals } from "@shared/quotation-totals";
 import { DEFAULT_HEADER_EN, DEFAULT_CONTRACT_EN, paymentTimingEn, leadTimeEn } from "@shared/quotation-en";
 
 const FONT_DIR = path.join(process.cwd(), "server", "fonts");
@@ -71,23 +72,9 @@ export async function generateQuotationPDF(quotationId: string, inquiry: any): P
   const regularItems = items.filter(i => !i.isAdjustment);
   const adjustmentItems = items.filter(i => i.isAdjustment);
 
-  const regularSubtotal = sumAmt(regularItems);
-  const adjTotal = sumAmt(adjustmentItems);
-  const supplyAmount = en ? Math.round((regularSubtotal + adjTotal) * 100) / 100 : regularSubtotal + adjTotal;
-
-  const discountType = quotation.discountType || "amount";
-  const discountValue = en ? num(quotation.discountValueFx) : (quotation.discountValue || 0);
-  const discountTruncUnit = en ? 0 : parseInt((quotation.discountTruncUnit as string) || "0") || 0;
-  const discountAmount = discountValue > 0
-    ? (discountType === "percent" ? Math.round(supplyAmount * discountValue / 100) : discountValue)
-    : 0;
-  let afterDiscount = en ? Math.round((supplyAmount - discountAmount) * 100) / 100 : supplyAmount - discountAmount;
-  if (discountTruncUnit > 0 && discountAmount > 0) afterDiscount = Math.floor(afterDiscount / discountTruncUnit) * discountTruncUnit;
-  const actualDiscount = supplyAmount - afterDiscount;
-  const truncLabel = discountTruncUnit === 1000000 ? "백만원절사" : discountTruncUnit === 100000 ? "십만원절사" : discountTruncUnit === 10000 ? "만원절사" : discountTruncUnit === 1000 ? "천원절사" : "";
-
-  const tax = en ? 0 : Math.round(afterDiscount * 0.1);
-  const total = afterDiscount + tax;
+  // 금액은 화면과 같은 공용 계산(shared/quotation-totals)을 쓴다.
+  // 작성중 견적은 저장된 네고 입력 + 현재 품목으로 다시 계산하고, 발송/수주 견적은 확정된 스냅샷을 쓴다.
+  const { supplyAmount, afterDiscount, actualDiscount, tax, total } = computeQuoteTotals(quotation, items);
   const grouped = groupByCategory(regularItems, T.other);
 
   return new Promise((resolve, reject) => {
@@ -778,23 +765,12 @@ export async function generateQuotationExcel(quotationId: string, inquiry: any):
   const regularItems = items.filter(i => !i.isAdjustment);
   const adjustmentItems = items.filter(i => i.isAdjustment);
 
-  const regularSubtotal = regularItems.reduce((s, i) => s + (i.amount || 0), 0);
-  const adjTotal = adjustmentItems.reduce((s, i) => s + (i.amount || 0), 0);
-  const supplyAmount = regularSubtotal + adjTotal;
-
-  const xlDiscountType = quotation.discountType || "amount";
-  const xlDiscountValue = quotation.discountValue || 0;
-  const xlDiscountTruncUnit = parseInt((quotation.discountTruncUnit as string) || "0") || 0;
-  const xlDiscountAmount = xlDiscountValue > 0
-    ? (xlDiscountType === "percent" ? Math.round(supplyAmount * xlDiscountValue / 100) : xlDiscountValue)
-    : 0;
-  let afterDiscount = supplyAmount - xlDiscountAmount;
-  if (xlDiscountTruncUnit > 0 && xlDiscountAmount > 0) afterDiscount = Math.floor(afterDiscount / xlDiscountTruncUnit) * xlDiscountTruncUnit;
-  const xlActualDiscount = supplyAmount - afterDiscount;
+  // 금액은 화면·PDF와 같은 공용 계산(shared/quotation-totals)
+  const totals = computeQuoteTotals(quotation, items);
+  const { adjTotal, supplyAmount, tax, total } = totals;
+  const xlActualDiscount = totals.actualDiscount;
+  const xlDiscountTruncUnit = totals.truncUnit;
   const xlTruncLabel = xlDiscountTruncUnit === 1000000 ? "백만원절사" : xlDiscountTruncUnit === 100000 ? "십만원절사" : xlDiscountTruncUnit === 10000 ? "만원절사" : xlDiscountTruncUnit === 1000 ? "천원절사" : "";
-
-  const tax = Math.round(afterDiscount * 0.1);
-  const total = afterDiscount + tax;
   const grouped = groupByCategory(regularItems);
 
   const wb = new ExcelJS.Workbook();
@@ -806,8 +782,11 @@ export async function generateQuotationExcel(quotationId: string, inquiry: any):
   ];
 
   const truncSuffix = xlTruncLabel ? ` (${xlTruncLabel})` : "";
-  const discountTypeDesc = xlDiscountType === "percent" ? `${xlDiscountValue}%` : `${fmtNum(xlDiscountValue)}원`;
-  const discountDesc = xlDiscountValue > 0
+  // "절사 전 할인 → 실제 할인(절사 포함)". 옛 % 방식으로 발송된 견적만 %로 표기
+  const discountTypeDesc = totals.frozen && quotation.discountType === "percent"
+    ? `${quotation.discountValue || 0}%`
+    : `${fmtNum(totals.discountBeforeTrunc)}원`;
+  const discountDesc = xlActualDiscount > 0
     ? `${discountTypeDesc} → ${fmtNum(xlActualDiscount)}원${truncSuffix}`
     : "-";
 
