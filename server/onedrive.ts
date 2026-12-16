@@ -509,6 +509,18 @@ async function ensureSalesFolderPath(relPath: string): Promise<void> {
   }
 }
 
+// OneDrive가 거부하는 문자(" * : < > ? / \ |)와 끝의 마침표·공백을 정리해 폴더 이름으로 쓸 수 있게 한다.
+// 품명에 흔한 화살표(->, <-)는 뜻이 남도록 →, ←로 바꾼다.
+export function safeFolderName(name: string): string {
+  return name
+    .replace(/->/g, '→')
+    .replace(/<-/g, '←')
+    .replace(/[\/\\:*?"<>|]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/[.\s]+$/, '')
+    .trim();
+}
+
 export async function createInquiryFolder(yearFolderName: string, folderName: string): Promise<OneDriveFolder> {
   const create = () => graphCallWithRetry(
     (token) => graphFetchDirect(`/me/drive/root:/1.영업/${yearFolderName}:/children`, token, {

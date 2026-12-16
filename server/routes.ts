@@ -16,6 +16,7 @@ import {
   readInfoJson,
   writeInfoJson,
   createInquiryFolder,
+  safeFolderName,
   listFoldersByPath,
   getFolderMetadata,
   checkConnectionStatus,
@@ -429,7 +430,8 @@ export async function registerRoutes(
 
       try {
         const yearFolderName = data.region === "overseas" ? `해외영업/${data.year}` : `${data.year} 영업`;
-        const folderName = `${nextNumber}_${data.customerName}_${data.productInfo || ''}`.replace(/\/$/, '');
+        // 품명·상호의 '>' 같은 문자를 OneDrive가 거부해 폴더 없이 저장되던 문제 — 이름을 정리해서 만든다
+        const folderName = safeFolderName(`${nextNumber}_${data.customerName}_${data.productInfo || ''}`.replace(/\/$/, ''));
         const folder = await createInquiryFolder(yearFolderName, folderName);
         data.source = "onedrive";
         data.onedriveFolderId = folder.id;
