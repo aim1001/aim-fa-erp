@@ -1106,6 +1106,11 @@ export async function registerRoutes(
       let synced = 0;
       let skipped = 0;
       let total = 0;
+      // 폴더 생성이 실패해 폴더 없이 저장된 국내 인콰이어리 — 같은 번호의 폴더가 생기면 새로 만들지 않고 연결한다
+      const folderless = new Map<string, string>();
+      for (const inq of await storage.getInquiries()) {
+        if (!inq.onedriveFolderId && inq.region !== "overseas") folderless.set(`${inq.year}|${inq.inquiryNumber}`, inq.id);
+      }
 
       const foldersToSync = yearFolders.filter(f => {
         if (!f.name.includes('영업')) return false;
@@ -1140,6 +1145,15 @@ export async function registerRoutes(
             if (!parsed) {
               console.warn(`Skipping invalid folder: ${folder.name}`);
               skipped++;
+              continue;
+            }
+
+            const orphanId = folderless.get(`${year}|${parsed.inquiryNumber}`);
+            if (orphanId) {
+              await storage.updateInquiry(orphanId, { onedriveFolderId: folder.id, onedriveFolderName: folder.name, source: "onedrive" });
+              folderless.delete(`${year}|${parsed.inquiryNumber}`);
+              console.log(`[sync-onedrive] 폴더 없던 인콰이어리 ${parsed.inquiryNumber}에 폴더 연결: ${folder.name}`);
+              synced++;
               continue;
             }
 
