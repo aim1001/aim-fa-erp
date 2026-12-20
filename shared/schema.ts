@@ -896,3 +896,17 @@ export const bankTransactions = pgTable("bank_transactions", {
 export const insertBankTransactionSchema = createInsertSchema(bankTransactions).omit({ id: true, createdAt: true });
 export type InsertBankTransaction = z.infer<typeof insertBankTransactionSchema>;
 export type BankTransaction = typeof bankTransactions.$inferSelect;
+
+// AI 비서 사용량 기록 (DB 반영은 수동 SQL: CREATE TABLE IF NOT EXISTS ai_usage_logs ...)
+export const aiUsageLogs = pgTable("ai_usage_logs", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  createdAt: timestamp("created_at").defaultNow(),
+  feature: text("feature").default("assistant"),
+  model: text("model"),
+  inputTokens: integer("input_tokens").default(0),
+  outputTokens: integer("output_tokens").default(0),
+  cacheCreationTokens: integer("cache_creation_tokens").default(0),
+  cacheReadTokens: integer("cache_read_tokens").default(0),
+  costUsd: numeric("cost_usd", { precision: 12, scale: 6 }).default("0"),
+});
+export type AiUsageLog = typeof aiUsageLogs.$inferSelect;

@@ -32,6 +32,7 @@ import { computeQuoteTotals, quoteDiscountSnapshot, quoteFinalKrw, isQuoteLocked
 import type { Quotation, QuotationItem } from "@shared/schema";
 import { regenerateExportPlan, nextExportProjectNumber } from "./export-plan";
 import { calcExportRevenue } from "@shared/export-revenue";
+import { registerAssistantRoutes } from "./assistant";
 
 declare module "express-session" {
   interface SessionData {
@@ -121,6 +122,9 @@ export async function registerRoutes(
     }
     return requireAuth(req, res, next);
   });
+
+  // AI 비서 (조회 전용) — 위 인증 미들웨어 뒤에 등록해야 로그인 필요
+  registerAssistantRoutes(app);
 
   // 홈페이지 문의는 리드 손실 방지를 위해 관대하게 검증 (필드 누락·이메일 형식오류여도 접수)
   const webInquirySchema = z.object({

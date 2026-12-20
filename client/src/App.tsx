@@ -37,6 +37,7 @@ import CustomerLedger from "@/pages/customer-ledger";
 import Login from "@/pages/login";
 import { getQueryFn } from "@/lib/queryClient";
 import { FinanceGuard } from "@/components/finance-guard";
+import { AssistantPanel } from "@/components/assistant-panel";
 
 function Router() {
   return (
@@ -233,7 +234,8 @@ function AuthenticatedApp() {
           <header className="flex items-center gap-2 p-2 border-b">
             <SidebarTrigger data-testid="button-sidebar-toggle" />
             <span className="text-sm font-medium text-muted-foreground">Sales Manager</span>
-            <div className="ml-auto">
+            <div className="ml-auto flex items-center gap-1">
+              <AssistantPanel />
               <TelegramMemoButton />
             </div>
           </header>
