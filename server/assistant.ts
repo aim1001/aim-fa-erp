@@ -5,20 +5,31 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { Express, Request, Response } from "express";
 import { pool } from "./db";
+import { receivablesReport, unissuedInvoicesReport } from "./assistant-reports";
 
 type MessageParam = Anthropic.Beta.BetaMessageParam;
 type Tool = Anthropic.Beta.BetaTool;
 type ToolResult = Anthropic.Beta.BetaToolResultBlockParam;
 
-const MODEL = "claude-sonnet-5-5";
+// 기본은 빠른 모드(Haiku). 돈·정책 판단처럼 정확도가 중요하면 Haiku가 [정밀검토 추천]을 붙이고,
+// 사용자가 버튼을 누르면 같은 질문을 정밀 모드(Sonnet)로 다시 돌린다.
+type Mode = "fast" | "precise";
+const MODELS: Record<Mode, string> = {
+  fast: "claude-haiku-5-5",
+  precise: "claude-sonnet-5-5",
+};
 const MAX_STEPS = 12; // 한 질문에서 도구 호출 왕복 최대 횟수
 const MAX_RESULT_CHARS = 40_000; // 도구 결과 1건당 최대 글자수(토큰 비용 방지)
 
 // USD / 100만 토큰. 응답 model 기준으로 계산(서버 측 fallback으로 다른 모델이 답할 수 있음).
-const PRICES: Record<string, { input: number; output: number; cacheWrite: number; cacheRead: number }> = {
+type Price = { input: number; output: number; cacheWrite: number; cacheRead: number };
+const PRICES: Record<string, Price> = {
+  "claude-haiku-5-5": { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 },
   "claude-sonnet-5-5": { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.1 },
   "claude-sonnet-5": { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.2 },
 };
+// Haiku 5.5는 프롬프트가 10만 토큰을 넘으면 단가가 5배
+const HAIKU_LONG: Price = { input: 0.5, output: 2.5, cacheWrite: 0.625, cacheRead: 0.05 };
 
 let client: Anthropic | null = null;
 function getClient(): Anthropic | null {
@@ -29,9 +40,11 @@ function getClient(): Anthropic | null {
 
 // ───────────────────────── 시스템 프롬프트 ─────────────────────────
 
-function systemPrompt(): string {
-  const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Seoul" });
-  return `너는 AIM FA(공장자동화 장비 회사) 사내 ERP의 업무 비서다. 오늘은 ${today}(KST)이다.
+// 시스템 프롬프트는 모드·날짜와 무관하게 **항상 같은 글자**여야 한다.
+// (이전 턴의 thinking 블록은 같은 system으로 만들어진 대화에서만 유효 — 바뀌면 400. 캐시도 깨짐)
+// 오늘 날짜는 새 사용자 질문 앞에 "[오늘: YYYY-MM-DD]"로 붙인다(withToday).
+// [정밀검토 추천] 줄은 두 모델 모두 붙일 수 있고, 화면은 빠른 모드 답변일 때만 버튼으로 보여준다.
+const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP의 업무 비서다. 사용자 질문 앞의 [오늘: YYYY-MM-DD]가 오늘 날짜(KST)다.
 사용자는 사내 직원이고 한국어로 묻는다. 한국어로 간결하게 답한다.
 
 ## 지금 할 수 있는 일 (1단계)
@@ -56,11 +69,31 @@ function systemPrompt(): string {
 - 테이블·컬럼이 확실하지 않으면 describe_tables로 먼저 확인하고 query_db로 조회한다.
 
 ## 업무 규칙 (틀리기 쉬운 것)
-- "수금됨" 판정은 화면마다 다르다. 미수금 화면=은행거래 매칭 기준, 매출계산서/거래원장=payments(status='completed') 합산. 미수·수금 질문에는 어느 기준인지 밝힌다.
-- invoice_number가 NULL인 매출계산서는 자동 생성된 예정(placeholder) 계산서일 수 있다. 실제 발행분과 구분한다.
+- 매출계산서 수금액(수금관리·거래원장 공용 규칙) = max(은행거래 매칭 합계 bank_transactions.credit_amount, 완료 수금 payments(type='income', status='completed') 합계 COALESCE(actual_amount, amount)). sales_invoices.status='paid'면 총액 전액 수금으로 본다. 미수 = total_amount − 수금액.
+- **미수금은 발행된 계산서(issue_date 있음)만** 대상이다. issue_date가 NULL이면 아직 발행 전(미발행)이다.
+- **미발행 계산서** = issue_date NULL이고 planned_issue_date(발행 예정일)가 있는 것. 프로젝트 전환 때 자동 생성된 예정분(placeholder, invoice_number NULL)이다. 예정일이 오늘보다 이전이면 "발행 지연".
+- 같은 프로젝트·단계(invoice_stage)에 발행분과 미발행 예정분이 함께 있거나, 같은 금액·같은 날짜 계산서가 2건이면 중복일 수 있다. project_id가 없는 계산서도 따로 짚는다.
+- 미수 금액이 공급가의 10%(부가세)와 같으면 부가세만 미입금됐을 가능성을 짚는다.
+- **미수·수금 질문은 receivables_report, 계산서 미발행 질문은 unissued_invoices_report를 먼저 쓴다.** 도구가 준 합계·건수를 그대로 옮기고 숫자를 직접 더하거나 빼지 않는다. 도구에 없는 합계가 필요하면 query_db의 SUM으로 구한다.
+- 도구의 flags는 확인이 필요한 후보다. 확정처럼 말하지 말고 "~로 보입니다, 확인 필요"로 쓴다. 거래처명은 도구가 준 표기 그대로 쓴다.
 - 국세(부가세)와 세무서(체납 분납)는 다른 항목이다. 합치지 않는다.
 - 대표 개인명의 큰 출금은 대부분 매입성이다. 급여로 보지 않는다.
-- 거래처명은 (주)/㈜/주식회사/공백 차이로 같은 회사가 여러 표기로 있을 수 있다.`;
+- 거래처명은 (주)/㈜/주식회사/공백 차이로 같은 회사가 여러 표기로 있을 수 있다.
+
+## 정밀 검토 추천
+아래 중 하나라도 해당하면 답변의 **맨 마지막 줄**에 정확히 이 형식으로 한 줄을 붙인다:
+[정밀검토 추천] 왜 더 꼼꼼한 검토가 필요한지 한 문장
+- 돈·수금·미수·세금 금액을 확정하거나 계산서와 입금을 맞춰 보는 답
+- 여러 건을 바꾸는 변경안(숨김·단가 수정 등) 또는 처리 방침·정책 판단
+- 조회 결과끼리 맞지 않거나, 데이터 해석이 애매하거나, 네 답에 확신이 낮을 때
+단순 조회·목록·건수 질문에는 붙이지 않는다. 이 줄 외에는 검토 모드 이야기를 하지 않는다.`;
+
+// 새 사용자 질문(문자열)에만 오늘 날짜를 붙인다. 이미 붙어 있으면(정밀 재실행 등) 그대로.
+function withToday(messages: MessageParam[]): MessageParam[] {
+  const last = messages[messages.length - 1];
+  if (last?.role !== "user" || typeof last.content !== "string" || last.content.startsWith("[오늘:")) return messages;
+  const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Seoul" });
+  return [...messages.slice(0, -1), { role: "user", content: `[오늘: ${today}]\n${last.content}` }];
 }
 
 // ───────────────────────── 도구 정의 ─────────────────────────
@@ -142,6 +175,37 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         months: { type: "integer", description: "기준 개월 수. 기본 12." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "receivables_report",
+    description:
+      "미수금 집계(수금관리 화면과 같은 규칙, 서버가 계산). 요약 합계(화면 기준 순미수·미수 건 합계·과입금·음수 수정계산서·발행 전 입금·경과일 구간), " +
+      "미수가 남은 계산서 목록(오래된 순, 부가세만 미입금·부분입금·수정계산서 상계 후보·같은 날 같은 금액·은행/수금기록 불일치 표시), 거래처별 합계, " +
+      "과입금(은행 입금 여러 건이 한 계산서에 매칭된 경우 등) 목록을 준다. 미수·수금·과입금 질문에는 이 도구를 먼저 쓴다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        customer: { type: "string", description: "거래처명 일부(법인격 표기·공백 무시). 생략하면 전체." },
+        project_number: { type: "string", description: "프로젝트 번호(예: 26-11). 생략하면 전체." },
+        year: { type: "integer", description: "작성일(없으면 발행일) 연도. 생략하면 전체 기간." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "unissued_invoices_report",
+    description:
+      "미발행 매출계산서(발행 예정분) 집계(서버가 계산). 요약 합계(전체·예정일 지남·30일 내·정리 필요), 예정일 순 목록과 정리 필요 표시" +
+      "(프로젝트 미연결·번호 충돌·같은 단계 발행분/예정분 중복과 금액 배수·입금됐는데 미발행), 프로젝트별 계약 공급가 대비 계산서(발행+예정) 합계 검증을 준다. " +
+      "계산서 미발행·발행 예정·정리 질문에는 이 도구를 먼저 쓴다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        customer: { type: "string", description: "거래처명 일부. 생략하면 전체." },
+        project_number: { type: "string", description: "프로젝트 번호. 생략하면 전체." },
       },
       additionalProperties: false,
     },
@@ -295,6 +359,12 @@ export async function runTool(name: string, input: any): Promise<unknown> {
       );
     }
 
+    case "receivables_report":
+      return receivablesReport(input);
+
+    case "unissued_invoices_report":
+      return unissuedInvoicesReport(input);
+
     default:
       throw new Error(`알 수 없는 도구: ${name}`);
   }
@@ -311,7 +381,10 @@ function toResultText(result: unknown): string {
 // ───────────────────────── 사용량 기록 ─────────────────────────
 
 function costOf(model: string, usage: Anthropic.Beta.BetaUsage): number {
-  const p = PRICES[model] ?? PRICES[MODEL];
+  const promptTokens =
+    (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0);
+  const p =
+    model === "claude-haiku-5-5" && promptTokens > 100_000 ? HAIKU_LONG : PRICES[model] ?? PRICES[MODELS.precise];
   const M = 1_000_000;
   return (
     ((usage.input_tokens ?? 0) * p.input +
@@ -361,24 +434,35 @@ async function chat(req: Request, res: Response) {
     return res.status(400).json({ message: "messages가 올바르지 않습니다." });
   }
 
-  const messages: MessageParam[] = [...incoming];
+  const mode: Mode = req.body?.mode === "precise" ? "precise" : "fast";
+  const model = MODELS[mode];
+  const messages: MessageParam[] = withToday([...incoming]);
   let reply = "";
   let totalCost = 0;
+  let answeredBy = model;
   const toolsUsed: string[] = [];
 
   try {
     for (let step = 0; step < MAX_STEPS; step++) {
       const response = await anthropic.beta.messages.create({
-        model: MODEL,
+        model,
         max_tokens: 16000,
-        betas: ["server-side-fallback-2026-07-01"],
-        fallbacks: "default",
+        // thinking-binding: 배포로 도구·프롬프트가 바뀐 뒤 이어지는 대화처럼 이전 thinking 블록이
+        //   검증에 실패하면 400 대신 그 블록만 버리고 진행(drop_block).
+        // server-side-fallback: 거절 시 서버 측 대체 모델 — Sonnet만 지원(Haiku 5.5는 없음)
+        betas:
+          mode === "precise"
+            ? ["thinking-binding-controls-2026-08-01", "server-side-fallback-2026-07-01"]
+            : ["thinking-binding-controls-2026-08-01"],
+        ...(mode === "precise" ? { fallbacks: "default" as const } : {}),
+        thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
         output_config: { effort: "medium" },
         cache_control: { type: "ephemeral" },
-        system: systemPrompt(),
+        system: SYSTEM_PROMPT,
         tools: TOOLS,
         messages,
       });
+      answeredBy = response.model;
       totalCost += await logUsage(response.model, response.usage);
 
       if (response.stop_reason === "refusal") {
@@ -416,7 +500,7 @@ async function chat(req: Request, res: Response) {
       }
     }
 
-    res.json({ messages, reply, toolsUsed, costUsd: totalCost });
+    res.json({ messages, reply, toolsUsed, costUsd: totalCost, mode, model: answeredBy });
   } catch (e: any) {
     console.error("[assistant] chat failed:", e);
     if (e instanceof Anthropic.AuthenticationError) {
@@ -451,7 +535,7 @@ async function usage(_req: Request, res: Response) {
   const thisMonth = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Seoul" }).slice(0, 7);
   const current = r.rows.find((x) => x.month === thisMonth) ?? { month: thisMonth, calls: 0, cost_usd: 0 };
   const previous = r.rows.find((x) => x.month !== thisMonth) ?? null;
-  res.json({ configured: !!process.env.ANTHROPIC_API_KEY, model: MODEL, current, previous });
+  res.json({ configured: !!process.env.ANTHROPIC_API_KEY, models: MODELS, current, previous });
 }
 
 export function registerAssistantRoutes(app: Express) {

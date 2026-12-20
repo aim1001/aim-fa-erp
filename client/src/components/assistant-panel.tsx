@@ -9,14 +9,29 @@ import { Sparkles, Send, RotateCcw, Loader2 } from "lucide-react";
 import { queryClient } from "@/lib/queryClient";
 
 type ApiMessage = { role: "user" | "assistant"; content: string | Array<{ type: string; text?: string }> };
+type Mode = "fast" | "precise";
 type Usage = {
   configured: boolean;
-  model: string;
   current: { month: string; calls: number; cost_usd: number };
   previous: { month: string; calls: number; cost_usd: number } | null;
 };
 
 const STORAGE_KEY = "assistant-history-v1";
+const MODE_KEY = "assistant-mode-v1";
+
+// Haiku 답변 끝의 "[정밀검토 추천] 이유" 줄을 떼어 낸다
+const HINT_RE = /\n?\s*\[정밀검토 추천\]\s*(.*)\s*$/;
+function splitHint(text: string): { clean: string; hint: string | null } {
+  const m = text.match(HINT_RE);
+  if (!m) return { clean: text, hint: null };
+  return { clean: text.slice(0, m.index).trim(), hint: m[1].trim() || "정확도가 중요한 답변입니다." };
+}
+
+function modelLabel(model: string): string {
+  if (model.includes("haiku")) return "Haiku(빠름)";
+  if (model.includes("sonnet")) return "Sonnet(정밀)";
+  return model;
+}
 
 const EXAMPLES = [
   "가격이 이상하게 들어간 부품 찾아줘",
@@ -37,11 +52,15 @@ function loadHistory(): ApiMessage[] {
 function bubbles(history: ApiMessage[]): Array<{ role: "user" | "assistant"; text: string }> {
   const out: Array<{ role: "user" | "assistant"; text: string }> = [];
   for (const m of history) {
+    // 도구를 부르는 중간 응답에 붙은 메모(예: "Group by vendor_id...")는 최종 답이 아니므로 숨긴다
+    if (m.role === "assistant" && Array.isArray(m.content) && m.content.some((b) => b.type === "tool_use")) continue;
     const text =
       typeof m.content === "string"
         ? m.content
         : m.content.filter((b) => b.type === "text" && b.text).map((b) => b.text).join("\n");
-    if (text.trim()) out.push({ role: m.role, text: text.trim() });
+    // 서버가 질문 앞에 붙인 "[오늘: YYYY-MM-DD]"는 화면에서 숨긴다
+    const clean = m.role === "user" ? text.replace(/^\[오늘: [^\]]*\]\n?/, "") : text;
+    if (clean.trim()) out.push({ role: m.role, text: clean.trim() });
   }
   return out;
 }
@@ -110,6 +129,9 @@ export function AssistantPanel() {
   const [error, setError] = useState<string | null>(null);
   // 서버 안내 문구(거절·중단 등) — 대화 기록에는 넣지 않는다
   const [notice, setNotice] = useState<string | null>(null);
+  // 기본은 빠른 모드(Haiku). 정밀 모드(Sonnet)는 직접 켜거나 추천 버튼으로 한 번만 쓸 수 있다.
+  const [mode, setMode] = useState<Mode>(() => (localStorage.getItem(MODE_KEY) === "precise" ? "precise" : "fast"));
+  const [lastInfo, setLastInfo] = useState<{ model: string; costUsd: number } | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const { data: usage } = useQuery<Usage>({ queryKey: ["/api/assistant/usage"], enabled: open });
@@ -119,24 +141,47 @@ export function AssistantPanel() {
   }, [history]);
 
   useEffect(() => {
+    localStorage.setItem(MODE_KEY, mode);
+  }, [mode]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [history, busy, open]);
 
   async function send(text: string) {
     const q = text.trim();
     if (!q || busy) return;
-    const next: ApiMessage[] = [...history, { role: "user", content: q }];
+    await run([...history, { role: "user", content: q }], mode, q);
+  }
+
+  // 마지막 질문을 정밀 모드로 다시: 마지막 사용자 질문(문자열 메시지)까지만 남기고 그 뒤(빠른 모드 답·도구 호출)는 버린다
+  async function rerunPrecise() {
+    if (busy) return;
+    let cut = -1;
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (history[i].role === "user" && typeof history[i].content === "string") {
+        cut = i;
+        break;
+      }
+    }
+    if (cut < 0) return;
+    await run(history.slice(0, cut + 1), "precise", null);
+  }
+
+  async function run(next: ApiMessage[], runMode: Mode, typed: string | null) {
+    const prev = history;
     setHistory(next);
     setInput("");
     setError(null);
     setNotice(null);
+    setLastInfo(null);
     setBusy(true);
     try {
       const res = await fetch("/api/assistant/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ messages: next }),
+        body: JSON.stringify({ messages: next, mode: runMode }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.message || `오류 (${res.status})`);
@@ -148,11 +193,12 @@ export function AssistantPanel() {
       const reply = String(data.reply || "").trim();
       setHistory(serverHistory);
       setNotice(reply && !(lastShown?.role === "assistant" && lastShown.text === reply) ? reply : null);
+      setLastInfo({ model: String(data.model || ""), costUsd: Number(data.costUsd || 0) });
       queryClient.invalidateQueries({ queryKey: ["/api/assistant/usage"] });
     } catch (e: any) {
       setError(e.message || "요청 실패");
-      setHistory(history); // 실패한 질문은 되돌려서 다시 보낼 수 있게
-      setInput(q);
+      setHistory(prev); // 실패하면 보내기 전 상태로 되돌려서 다시 보낼 수 있게
+      if (typed) setInput(typed);
     } finally {
       setBusy(false);
     }
@@ -162,6 +208,7 @@ export function AssistantPanel() {
     setHistory([]);
     setNotice(null);
     setError(null);
+    setLastInfo(null);
   }
 
   const shown = bubbles(history);
@@ -183,6 +230,20 @@ export function AssistantPanel() {
           <div className="flex items-center gap-2 pr-6">
             <SheetTitle className="text-base">AI 비서</SheetTitle>
             <span className="text-[11px] text-muted-foreground">조회·분석 전용</span>
+            <div className="ml-2 flex rounded-md border text-[11px] overflow-hidden" data-testid="toggle-assistant-mode">
+              {(["fast", "precise"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setMode(m)}
+                  disabled={busy}
+                  className={`px-2 py-0.5 ${mode === m ? "bg-primary text-primary-foreground" : "hover:bg-accent"}`}
+                  title={m === "fast" ? "Haiku: 빠르고 저렴 (기본)" : "Sonnet: 더 정확, 비용 약 20배"}
+                >
+                  {m === "fast" ? "빠름" : "정밀"}
+                </button>
+              ))}
+            </div>
             <Button variant="ghost" size="sm" className="ml-auto h-7 text-xs" onClick={reset} disabled={busy} data-testid="button-assistant-reset">
               <RotateCcw className="h-3 w-3 mr-1" />새 대화
             </Button>
@@ -215,9 +276,32 @@ export function AssistantPanel() {
                 <div className="bg-primary text-primary-foreground rounded-lg px-3 py-2 text-sm max-w-[85%] whitespace-pre-wrap">{b.text}</div>
               </div>
             ) : (
-              <div key={i} className="bg-muted/50 rounded-lg px-3 py-2 max-w-full">
-                <Markdown text={b.text} />
-              </div>
+              (() => {
+                const { clean, hint } = splitHint(b.text);
+                const isLast = i === shown.length - 1;
+                return (
+                  <div key={i} className="space-y-1.5">
+                    <div className="bg-muted/50 rounded-lg px-3 py-2 max-w-full">
+                      <Markdown text={clean} />
+                    </div>
+                    {isLast && lastInfo && !busy && (
+                      <div className="text-[11px] text-muted-foreground px-1" data-testid="text-assistant-answered-by">
+                        {modelLabel(lastInfo.model)} · ${lastInfo.costUsd.toFixed(4)}
+                      </div>
+                    )}
+                    {isLast && hint && !busy && lastInfo?.model.includes("haiku") && (
+                      <div className="flex items-start gap-2 text-xs bg-blue-50 border border-blue-200 rounded-md px-3 py-2" data-testid="box-precise-hint">
+                        <span className="flex-1">
+                          <strong>정밀 검토 추천</strong> · {hint}
+                        </span>
+                        <Button size="sm" variant="outline" className="h-7 text-xs shrink-0" onClick={rerunPrecise} data-testid="button-precise-rerun">
+                          Sonnet으로 다시 보기
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
             ),
           )}
           {busy && (
