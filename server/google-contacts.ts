@@ -425,8 +425,10 @@ async function buildPlan(people: people_v1.People): Promise<Plan> {
   return plan;
 }
 
-function sample(list: Entry[], n = 15) {
-  return list.slice(0, n).map(e => ({ name: displayName(e), phone: e.phones[0]?.value || null, email: e.emails[0] || null }));
+type PreviewRow = { action: "create" | "link" | "update"; name: string; google: string | null; group: GroupKind; phone: string | null; email: string | null };
+
+function row(action: PreviewRow["action"], e: Entry, google: string | null = null): PreviewRow {
+  return { action, name: displayName(e), google, group: e.group, phone: e.phones.map(p => p.value).join(", ") || null, email: e.emails.join(", ") || null };
 }
 
 export async function previewContactsSync() {
@@ -448,9 +450,11 @@ export async function previewContactsSync() {
     unchanged: plan.unchanged,
     notInErpAnymore: plan.stale,
     duplicatesInGoogle: plan.duplicates,
-    createSamples: sample(plan.creates),
-    linkSamples: plan.links.slice(0, 15).map(l => ({ erp: displayName(l.entry), google: l.existing.googleName })),
-    updateSamples: sample([...plan.fullUpdates, ...plan.mergeUpdates].map(u => u.entry)),
+    rows: [
+      ...plan.creates.map(e => row("create", e)),
+      ...plan.links.map(l => row("link", l.entry, l.existing.googleName)),
+      ...[...plan.fullUpdates, ...plan.mergeUpdates].map(u => row("update", u.entry, u.existing.googleName)),
+    ],
   };
 }
 

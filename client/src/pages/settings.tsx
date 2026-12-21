@@ -1135,9 +1135,7 @@ type ContactsPreview = {
   unchanged: number;
   notInErpAnymore: number;
   duplicatesInGoogle: number;
-  createSamples: { name: string; phone: string | null; email: string | null }[];
-  linkSamples: { erp: string; google: string }[];
-  updateSamples: { name: string; phone: string | null; email: string | null }[];
+  rows: { action: "create" | "link" | "update"; name: string; google: string | null; group: "customer" | "vendor"; phone: string | null; email: string | null }[];
 };
 
 type ContactsSyncResult = {
@@ -1241,24 +1239,35 @@ function GoogleContactsSync() {
               {preview.notInErpAnymore > 0 && ` · ERP에서 빠진 구글 연락처 ${preview.notInErpAnymore}건(그대로 둠)`}
               {preview.duplicatesInGoogle > 0 && ` · 구글에 중복 ${preview.duplicatesInGoogle}건`}
             </p>
-            {preview.createSamples.length > 0 && (
-              <div className="text-xs text-muted-foreground">
-                <span className="font-medium text-foreground">추가 예시: </span>
-                {preview.createSamples.map(s => s.name).join(", ")}
-                {preview.toCreate > preview.createSamples.length && ` 외 ${preview.toCreate - preview.createSamples.length}명`}
-              </div>
-            )}
-            {preview.linkSamples.length > 0 && (
-              <div className="text-xs text-muted-foreground">
-                <span className="font-medium text-foreground">연결 예시 (구글 이름 유지): </span>
-                {preview.linkSamples.map(s => `${s.erp} → ${s.google}`).join(", ")}
-                {preview.toLink > preview.linkSamples.length && ` 외 ${preview.toLink - preview.linkSamples.length}명`}
-              </div>
-            )}
-            {preview.updateSamples.length > 0 && (
-              <div className="text-xs text-muted-foreground">
-                <span className="font-medium text-foreground">수정 예시: </span>
-                {preview.updateSamples.map(s => s.name).join(", ")}
+            {preview.rows.length > 0 && (
+              <div className="max-h-96 overflow-auto rounded border" data-testid="table-google-contacts-preview">
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 bg-muted text-left">
+                    <tr>
+                      <th className="px-2 py-1.5 font-medium">구분</th>
+                      <th className="px-2 py-1.5 font-medium">ERP 이름</th>
+                      <th className="px-2 py-1.5 font-medium">구글에 있는 이름</th>
+                      <th className="px-2 py-1.5 font-medium">전화</th>
+                      <th className="px-2 py-1.5 font-medium">이메일</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {preview.rows.map((r, i) => (
+                      <tr key={i} className="border-t align-top">
+                        <td className="px-2 py-1 whitespace-nowrap">
+                          <span className={r.action === "create" ? "text-blue-600" : r.action === "link" ? "text-green-600" : "text-amber-600"}>
+                            {r.action === "create" ? "추가" : r.action === "link" ? "연결" : "수정"}
+                          </span>
+                          <span className="text-muted-foreground"> · {r.group === "customer" ? "고객사" : "거래처"}</span>
+                        </td>
+                        <td className="px-2 py-1">{r.name}</td>
+                        <td className="px-2 py-1 text-muted-foreground">{r.google || "-"}</td>
+                        <td className="px-2 py-1 whitespace-nowrap">{r.phone || "-"}</td>
+                        <td className="px-2 py-1 break-all">{r.email || "-"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
