@@ -922,6 +922,7 @@ export default function SettingsPage() {
 
           <TabsContent value="admin-tools" className="space-y-6 mt-6">
             <GoogleOAuthSettings />
+            <GoogleContactsSync />
             <AdminToolsSettings />
           </TabsContent>
         </Tabs>
@@ -1118,6 +1119,172 @@ function GoogleOAuthSettings() {
           <RefreshCw className="h-4 w-4 mr-2" />
           구글 재연결 (새 Refresh Token 발급)
         </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
+type ContactsPreview = {
+  erpContacts: number;
+  customers: number;
+  vendors: number;
+  skippedNoPhoneOrEmail: number;
+  toCreate: number;
+  toUpdate: number;
+  unchanged: number;
+  notInErpAnymore: number;
+  duplicatesInGoogle: number;
+  createSamples: { name: string; phone: string | null; email: string | null }[];
+  updateSamples: { name: string; phone: string | null; email: string | null }[];
+};
+
+type ContactsSyncResult = {
+  created: number;
+  updated: number;
+  unchanged: number;
+  failed: number;
+  notInErpAnymore: number;
+  skippedNoPhoneOrEmail: number;
+  errors: string[];
+};
+
+async function fetchJson<T>(method: string, url: string): Promise<T> {
+  const res = await fetch(url, { method, credentials: "include" });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body?.message || `요청 실패 (${res.status})`);
+  return body as T;
+}
+
+function GoogleContactsSync() {
+  const { toast } = useToast();
+  const [preview, setPreview] = useState<ContactsPreview | null>(null);
+  const [result, setResult] = useState<ContactsSyncResult | null>(null);
+
+  const { data: status, isLoading, refetch, isFetching } = useQuery<{ ok: boolean; reason?: string; message: string }>({
+    queryKey: ["/api/google/contacts/status"],
+    retry: false,
+  });
+
+  const previewMutation = useMutation({
+    mutationFn: () => fetchJson<ContactsPreview>("GET", "/api/google/contacts/preview"),
+    onSuccess: (data) => { setPreview(data); setResult(null); },
+    onError: (err: Error) => toast({ title: "미리보기 실패", description: err.message, variant: "destructive" }),
+  });
+
+  const syncMutation = useMutation({
+    mutationFn: () => fetchJson<ContactsSyncResult>("POST", "/api/google/contacts/sync"),
+    onSuccess: (data) => {
+      setResult(data);
+      setPreview(null);
+      toast({
+        title: data.failed ? "일부 실패" : "구글 연락처 동기화 완료",
+        description: `추가 ${data.created} · 수정 ${data.updated} · 변경 없음 ${data.unchanged}${data.failed ? ` · 실패 ${data.failed}` : ""}`,
+        variant: data.failed ? "destructive" : undefined,
+      });
+    },
+    onError: (err: Error) => toast({ title: "동기화 실패", description: err.message, variant: "destructive" }),
+  });
+
+  const ok = status?.ok;
+  const pending = preview ? preview.toCreate + preview.toUpdate : 0;
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <Users className="h-4 w-4" />
+          구글 연락처 동기화
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="flex items-start gap-3">
+          <div className="flex-1">
+            <p className="text-sm font-medium">ERP → 구글 연락처 (단방향)</p>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              고객사·거래처 담당자를 "AIM 고객사"/"AIM 거래처" 그룹으로 보냅니다. ERP에서 바뀐 연락처만 덮어쓰고, 구글에서 삭제하지는 않습니다.
+            </p>
+          </div>
+          {isLoading || isFetching ? (
+            <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+          ) : ok ? (
+            <Badge className="bg-green-100 text-green-700 border-0 shrink-0">
+              <CheckCircle className="h-3 w-3 mr-1" />사용 가능
+            </Badge>
+          ) : (
+            <Badge variant="outline" className="text-destructive border-destructive/40 shrink-0">
+              <XCircle className="h-3 w-3 mr-1" />사용 불가
+            </Badge>
+          )}
+        </div>
+
+        {status && (
+          <div className={`rounded-md px-4 py-3 text-xs flex items-start gap-2 ${ok ? "bg-muted/40 text-muted-foreground" : "bg-destructive/10 text-destructive"}`} data-testid="text-google-contacts-status">
+            {!ok && <AlertCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />}
+            <span className="flex-1">{status.message}</span>
+            <button className="underline shrink-0" onClick={() => refetch()}>다시 확인</button>
+          </div>
+        )}
+
+        {preview && (
+          <div className="rounded-md border px-4 py-3 text-sm space-y-2" data-testid="panel-google-contacts-preview">
+            <p>
+              ERP 연락처 <strong>{preview.erpContacts}</strong>명 (고객사 {preview.customers} · 거래처 {preview.vendors})
+            </p>
+            <p>
+              새로 추가 <strong className="text-blue-600">{preview.toCreate}</strong> · 수정 <strong className="text-amber-600">{preview.toUpdate}</strong> · 변경 없음 {preview.unchanged}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              전화·이메일이 없어 제외 {preview.skippedNoPhoneOrEmail}건
+              {preview.notInErpAnymore > 0 && ` · ERP에서 빠진 구글 연락처 ${preview.notInErpAnymore}건(그대로 둠)`}
+              {preview.duplicatesInGoogle > 0 && ` · 구글에 중복 ${preview.duplicatesInGoogle}건`}
+            </p>
+            {preview.createSamples.length > 0 && (
+              <div className="text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">추가 예시: </span>
+                {preview.createSamples.map(s => s.name).join(", ")}
+                {preview.toCreate > preview.createSamples.length && ` 외 ${preview.toCreate - preview.createSamples.length}명`}
+              </div>
+            )}
+            {preview.updateSamples.length > 0 && (
+              <div className="text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">수정 예시: </span>
+                {preview.updateSamples.map(s => s.name).join(", ")}
+              </div>
+            )}
+          </div>
+        )}
+
+        {result && (
+          <div className="rounded-md border px-4 py-3 text-sm space-y-1" data-testid="panel-google-contacts-result">
+            <p>
+              추가 <strong>{result.created}</strong> · 수정 <strong>{result.updated}</strong> · 변경 없음 {result.unchanged}
+              {result.failed > 0 && <> · <span className="text-destructive">실패 {result.failed}</span></>}
+            </p>
+            {result.errors.map((e, i) => <p key={i} className="text-xs text-destructive">{e}</p>)}
+          </div>
+        )}
+
+        <div className="flex gap-2">
+          <Button
+            variant="outline"
+            className="flex-1"
+            disabled={!ok || previewMutation.isPending || syncMutation.isPending}
+            onClick={() => previewMutation.mutate()}
+            data-testid="button-google-contacts-preview"
+          >
+            {previewMutation.isPending ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-2" />}
+            미리보기
+          </Button>
+          <Button
+            className="flex-1"
+            disabled={!ok || !preview || pending === 0 || syncMutation.isPending}
+            onClick={() => syncMutation.mutate()}
+            data-testid="button-google-contacts-sync"
+          >
+            {syncMutation.isPending ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Send className="h-4 w-4 mr-2" />}
+            {syncMutation.isPending ? "보내는 중..." : preview ? `구글로 보내기 (${pending}건)` : "구글로 보내기"}
+          </Button>
+        </div>
       </CardContent>
     </Card>
   );

@@ -9111,6 +9111,32 @@ export async function registerRoutes(
     }
   });
 
+  // 구글 연락처 동기화 (ERP → 구글, 단방향)
+  app.get("/api/google/contacts/status", requireAuth, async (_req, res) => {
+    const { checkContactsAccess } = await import("./google-contacts");
+    res.json(await checkContactsAccess());
+  });
+
+  app.get("/api/google/contacts/preview", requireAuth, async (_req, res) => {
+    try {
+      const { previewContactsSync } = await import("./google-contacts");
+      res.json(await previewContactsSync());
+    } catch (err: any) {
+      res.status(502).json({ message: err.message, reason: err.reason, detail: err.detail });
+    }
+  });
+
+  app.post("/api/google/contacts/sync", requireAuth, async (_req, res) => {
+    try {
+      const { runContactsSync } = await import("./google-contacts");
+      const result = await runContactsSync();
+      console.log("[google-contacts] sync", JSON.stringify(result));
+      res.json(result);
+    } catch (err: any) {
+      res.status(err.reason === "busy" ? 409 : 502).json({ message: err.message, reason: err.reason, detail: err.detail });
+    }
+  });
+
   app.get("/api/google-calendar/personal-events", async (req, res) => {
     try {
       const start = req.query.start as string;
