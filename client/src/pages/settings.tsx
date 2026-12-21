@@ -1130,16 +1130,19 @@ type ContactsPreview = {
   vendors: number;
   skippedNoPhoneOrEmail: number;
   toCreate: number;
+  toLink: number;
   toUpdate: number;
   unchanged: number;
   notInErpAnymore: number;
   duplicatesInGoogle: number;
   createSamples: { name: string; phone: string | null; email: string | null }[];
+  linkSamples: { erp: string; google: string }[];
   updateSamples: { name: string; phone: string | null; email: string | null }[];
 };
 
 type ContactsSyncResult = {
   created: number;
+  linked: number;
   updated: number;
   unchanged: number;
   failed: number;
@@ -1178,7 +1181,7 @@ function GoogleContactsSync() {
       setPreview(null);
       toast({
         title: data.failed ? "일부 실패" : "구글 연락처 동기화 완료",
-        description: `추가 ${data.created} · 수정 ${data.updated} · 변경 없음 ${data.unchanged}${data.failed ? ` · 실패 ${data.failed}` : ""}`,
+        description: `추가 ${data.created} · 기존 연락처 연결 ${data.linked} · 수정 ${data.updated} · 변경 없음 ${data.unchanged}${data.failed ? ` · 실패 ${data.failed}` : ""}`,
         variant: data.failed ? "destructive" : undefined,
       });
     },
@@ -1186,7 +1189,7 @@ function GoogleContactsSync() {
   });
 
   const ok = status?.ok;
-  const pending = preview ? preview.toCreate + preview.toUpdate : 0;
+  const pending = preview ? preview.toCreate + preview.toLink + preview.toUpdate : 0;
 
   return (
     <Card>
@@ -1201,7 +1204,7 @@ function GoogleContactsSync() {
           <div className="flex-1">
             <p className="text-sm font-medium">ERP → 구글 연락처 (단방향)</p>
             <p className="text-xs text-muted-foreground mt-0.5">
-              고객사·거래처 담당자를 "AIM 고객사"/"AIM 거래처" 그룹으로 보냅니다. ERP에서 바뀐 연락처만 덮어쓰고, 구글에서 삭제하지는 않습니다.
+              고객사·거래처 담당자를 "AIM 고객사"/"AIM 거래처" 그룹으로 보냅니다. 이미 구글에 있는 번호·이메일은 그 연락처에 연결하고(이름 유지, 번호·이메일만 보탬), 나머지는 새로 만듭니다. 구글에서 삭제하지는 않습니다.
             </p>
           </div>
           {isLoading || isFetching ? (
@@ -1231,7 +1234,7 @@ function GoogleContactsSync() {
               ERP 연락처 <strong>{preview.erpContacts}</strong>명 (고객사 {preview.customers} · 거래처 {preview.vendors})
             </p>
             <p>
-              새로 추가 <strong className="text-blue-600">{preview.toCreate}</strong> · 수정 <strong className="text-amber-600">{preview.toUpdate}</strong> · 변경 없음 {preview.unchanged}
+              새로 추가 <strong className="text-blue-600">{preview.toCreate}</strong> · 기존 연락처에 연결 <strong className="text-green-600">{preview.toLink}</strong> · 수정 <strong className="text-amber-600">{preview.toUpdate}</strong> · 변경 없음 {preview.unchanged}
             </p>
             <p className="text-xs text-muted-foreground">
               전화·이메일이 없어 제외 {preview.skippedNoPhoneOrEmail}건
@@ -1243,6 +1246,13 @@ function GoogleContactsSync() {
                 <span className="font-medium text-foreground">추가 예시: </span>
                 {preview.createSamples.map(s => s.name).join(", ")}
                 {preview.toCreate > preview.createSamples.length && ` 외 ${preview.toCreate - preview.createSamples.length}명`}
+              </div>
+            )}
+            {preview.linkSamples.length > 0 && (
+              <div className="text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">연결 예시 (구글 이름 유지): </span>
+                {preview.linkSamples.map(s => `${s.erp} → ${s.google}`).join(", ")}
+                {preview.toLink > preview.linkSamples.length && ` 외 ${preview.toLink - preview.linkSamples.length}명`}
               </div>
             )}
             {preview.updateSamples.length > 0 && (
@@ -1257,7 +1267,7 @@ function GoogleContactsSync() {
         {result && (
           <div className="rounded-md border px-4 py-3 text-sm space-y-1" data-testid="panel-google-contacts-result">
             <p>
-              추가 <strong>{result.created}</strong> · 수정 <strong>{result.updated}</strong> · 변경 없음 {result.unchanged}
+              추가 <strong>{result.created}</strong> · 연결 <strong>{result.linked}</strong> · 수정 <strong>{result.updated}</strong> · 변경 없음 {result.unchanged}
               {result.failed > 0 && <> · <span className="text-destructive">실패 {result.failed}</span></>}
             </p>
             {result.errors.map((e, i) => <p key={i} className="text-xs text-destructive">{e}</p>)}

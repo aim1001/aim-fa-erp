@@ -18,7 +18,9 @@ const GROUP_NAMES = { customer: "AIM 고객사", vendor: "AIM 거래처" } as co
 type GroupKind = keyof typeof GROUP_NAMES;
 
 const BATCH_SIZE = 200; // batchCreateContacts / batchUpdateContacts 한도
-const UPDATE_MASK = "names,phoneNumbers,emailAddresses,organizations,clientData,memberships";
+const MODE_FIELD = "aimErpMode"; // "linked" = 기존 연락처에 연결한 것
+const FULL_UPDATE_MASK = "names,phoneNumbers,emailAddresses,organizations,clientData,memberships";
+const MERGE_UPDATE_MASK = "phoneNumbers,emailAddresses,organizations,clientData,memberships";
 
 interface Entry {
   key: string;
@@ -35,8 +37,14 @@ interface Existing {
   resourceName: string;
   etag: string;
   hash: string | null;
+  // true = 원래 사용자가 만든 연락처에 ERP 표시만 붙인 것 → 이름은 건드리지 않고 번호·이메일만 보탠다
+  linked: boolean;
+  googleName: string;
   memberships: string[];
   otherClientData: { key: string; value: string }[];
+  phoneNumbers: people_v1.Schema$PhoneNumber[];
+  emailAddresses: people_v1.Schema$EmailAddress[];
+  organizations: people_v1.Schema$Organization[];
 }
 
 // ---------- 정규화 ----------
@@ -276,8 +284,17 @@ export async function checkContactsAccess(): Promise<{ ok: boolean; reason?: str
   }
 }
 
-async function listTaggedContacts(people: people_v1.People): Promise<{ map: Map<string, Existing>; duplicates: number }> {
-  const map = new Map<string, Existing>();
+
+function googleDisplayName(p: people_v1.Schema$Person): string {
+  const n = p.names?.[0];
+  return clean(n?.displayName || [n?.familyName, n?.givenName].filter(Boolean).join(" ")) || "(이름 없음)";
+}
+
+async function listGoogleContacts(people: people_v1.People) {
+  const tagged = new Map<string, Existing>();
+  // 아직 ERP 표시가 없는(사용자가 직접 만든) 연락처 — 번호·이메일로 찾아 연결한다
+  const untaggedByPhone = new Map<string, Existing>();
+  const untaggedByEmail = new Map<string, Existing>();
   let duplicates = 0;
   let pageToken: string | undefined;
   do {
@@ -285,28 +302,45 @@ async function listTaggedContacts(people: people_v1.People): Promise<{ map: Map<
       resourceName: "people/me",
       pageSize: 1000,
       pageToken,
-      personFields: "names,clientData,memberships",
+      personFields: "names,clientData,memberships,phoneNumbers,emailAddresses,organizations",
     });
     for (const p of res.data.connections || []) {
+      if (!p.resourceName || !p.etag) continue;
       const cd = p.clientData || [];
       const key = cd.find(d => d.key === KEY_FIELD)?.value;
-      if (!key || !p.resourceName || !p.etag) continue;
-      if (map.has(key)) { duplicates++; continue; }
-      map.set(key, {
+      const ex: Existing = {
         resourceName: p.resourceName,
         etag: p.etag,
         hash: cd.find(d => d.key === HASH_FIELD)?.value ?? null,
+        linked: cd.find(d => d.key === MODE_FIELD)?.value === "linked",
+        googleName: googleDisplayName(p),
         memberships: (p.memberships || [])
           .map(m => m.contactGroupMembership?.contactGroupResourceName)
           .filter((x): x is string => !!x),
         otherClientData: cd
-          .filter(d => d.key !== KEY_FIELD && d.key !== HASH_FIELD && d.key && d.value != null)
+          .filter(d => d.key && d.value != null && d.key !== KEY_FIELD && d.key !== HASH_FIELD && d.key !== MODE_FIELD)
           .map(d => ({ key: d.key!, value: d.value! })),
-      });
+        phoneNumbers: p.phoneNumbers || [],
+        emailAddresses: p.emailAddresses || [],
+        organizations: p.organizations || [],
+      };
+      if (key) {
+        if (tagged.has(key)) { duplicates++; continue; }
+        tagged.set(key, ex);
+        continue;
+      }
+      for (const ph of ex.phoneNumbers) {
+        const d = phoneDigits(ph.canonicalForm || ph.value || "");
+        if (d.length >= 7 && !untaggedByPhone.has(d)) untaggedByPhone.set(d, ex);
+      }
+      for (const em of ex.emailAddresses) {
+        const e = clean(em.value).toLowerCase();
+        if (e && !untaggedByEmail.has(e)) untaggedByEmail.set(e, ex);
+      }
     }
     pageToken = res.data.nextPageToken || undefined;
   } while (pageToken);
-  return { map, duplicates };
+  return { tagged, untaggedByPhone, untaggedByEmail, duplicates };
 }
 
 async function ensureGroups(people: people_v1.People, create: boolean): Promise<Record<GroupKind, string | null>> {
@@ -325,23 +359,27 @@ async function ensureGroups(people: people_v1.People, create: boolean): Promise<
   return out;
 }
 
-// 방금 만든 연락처가 목록 조회에 늦게 잡혀(구글 쪽 지연) 다시 실행 시 중복 생성되는 것을 막는다
-const recentlyCreated = new Map<string, number>();
+// 방금 만든/연결한 연락처가 목록 조회에 늦게 잡혀(구글 쪽 지연) 다시 실행 시 중복 생성되는 것을 막는다
+const recentlyTouched = new Map<string, number>();
 const RECENT_TTL_MS = 15 * 60 * 1000;
 let running = false;
 
 function pruneRecent() {
   const now = Date.now();
-  recentlyCreated.forEach((t, k) => {
-    if (now - t > RECENT_TTL_MS) recentlyCreated.delete(k);
+  recentlyTouched.forEach((t, k) => {
+    if (now - t > RECENT_TTL_MS) recentlyTouched.delete(k);
   });
 }
+
+interface Pair { entry: Entry; existing: Existing }
 
 interface Plan {
   entries: Entry[];
   skipped: number;
   creates: Entry[];
-  updates: { entry: Entry; existing: Existing }[];
+  links: Pair[];        // 기존 연락처에 연결 (이름 유지, 번호·이메일 보탬)
+  fullUpdates: Pair[];  // ERP가 만든 연락처, ERP 내용 바뀜 → 덮어씀
+  mergeUpdates: Pair[]; // 연결된 연락처, ERP 내용 바뀜 → 번호·이메일만 보탬
   unchanged: number;
   stale: number;
   duplicates: number;
@@ -350,28 +388,41 @@ interface Plan {
 async function buildPlan(people: people_v1.People): Promise<Plan> {
   pruneRecent();
   const { entries, skipped } = await collectErpContacts();
-  const { map, duplicates } = await listTaggedContacts(people);
-  const creates: Entry[] = [];
-  const updates: { entry: Entry; existing: Existing }[] = [];
-  let unchanged = 0;
+  const { tagged, untaggedByPhone, untaggedByEmail, duplicates } = await listGoogleContacts(people);
+  const plan: Plan = { entries, skipped, creates: [], links: [], fullUpdates: [], mergeUpdates: [], unchanged: 0, stale: 0, duplicates };
+  const usedForLink = new Set<string>();
   const erpKeys = new Set<string>();
   for (const e of entries) {
     erpKeys.add(e.key);
-    const ex = map.get(e.key);
-    if (!ex) {
-      if (recentlyCreated.has(e.key)) unchanged++;
-      else creates.push(e);
-    } else if (ex.hash !== hashOf(e)) {
-      updates.push({ entry: e, existing: ex });
+    const ex = tagged.get(e.key);
+    if (ex) {
+      if (ex.hash === hashOf(e)) plan.unchanged++;
+      else (ex.linked ? plan.mergeUpdates : plan.fullUpdates).push({ entry: e, existing: ex });
+      continue;
+    }
+    if (recentlyTouched.has(e.key)) { plan.unchanged++; continue; }
+    let match: Existing | undefined;
+    for (const p of e.phones) {
+      const m = untaggedByPhone.get(phoneDigits(p.value));
+      if (m && !usedForLink.has(m.resourceName)) { match = m; break; }
+    }
+    if (!match) {
+      for (const em of e.emails) {
+        const m = untaggedByEmail.get(em);
+        if (m && !usedForLink.has(m.resourceName)) { match = m; break; }
+      }
+    }
+    if (match) {
+      usedForLink.add(match.resourceName);
+      plan.links.push({ entry: e, existing: match });
     } else {
-      unchanged++;
+      plan.creates.push(e);
     }
   }
-  let stale = 0;
-  map.forEach((_v, k) => {
-    if (!erpKeys.has(k)) stale++;
+  tagged.forEach((_v, k) => {
+    if (!erpKeys.has(k)) plan.stale++;
   });
-  return { entries, skipped, creates, updates, unchanged, stale, duplicates };
+  return plan;
 }
 
 function sample(list: Entry[], n = 15) {
@@ -379,10 +430,9 @@ function sample(list: Entry[], n = 15) {
 }
 
 export async function previewContactsSync() {
-  let people: people_v1.People;
   let plan: Plan;
   try {
-    people = await getPeopleClient();
+    const people = await getPeopleClient();
     plan = await buildPlan(people);
   } catch (err) {
     throw explainGoogleError(err);
@@ -393,28 +443,54 @@ export async function previewContactsSync() {
     vendors: plan.entries.filter(e => e.group === "vendor").length,
     skippedNoPhoneOrEmail: plan.skipped,
     toCreate: plan.creates.length,
-    toUpdate: plan.updates.length,
+    toLink: plan.links.length,
+    toUpdate: plan.fullUpdates.length + plan.mergeUpdates.length,
     unchanged: plan.unchanged,
     notInErpAnymore: plan.stale,
     duplicatesInGoogle: plan.duplicates,
     createSamples: sample(plan.creates),
-    updateSamples: sample(plan.updates.map(u => u.entry)),
+    linkSamples: plan.links.slice(0, 15).map(l => ({ erp: displayName(l.entry), google: l.existing.googleName })),
+    updateSamples: sample([...plan.fullUpdates, ...plan.mergeUpdates].map(u => u.entry)),
   };
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
+// 기존 값 + ERP 값 (중복 제거) — 사용자가 넣은 번호·이메일은 지우지 않는다
+function mergedFields(entry: Entry, ex: Existing): people_v1.Schema$Person {
+  const want = desiredFields(entry);
+  const phoneNumbers: people_v1.Schema$PhoneNumber[] = ex.phoneNumbers.map(p => ({ value: p.value, type: p.type }));
+  const haveDigits = new Set(ex.phoneNumbers.map(p => phoneDigits(p.canonicalForm || p.value || "")));
+  for (const p of want.phoneNumbers || []) {
+    const d = phoneDigits(p.value || "");
+    if (!haveDigits.has(d)) { phoneNumbers.push(p); haveDigits.add(d); }
+  }
+  const emailAddresses: people_v1.Schema$EmailAddress[] = ex.emailAddresses.map(e => ({ value: e.value, type: e.type }));
+  const haveEmails = new Set(ex.emailAddresses.map(e => clean(e.value).toLowerCase()));
+  for (const e of want.emailAddresses || []) {
+    const v = clean(e.value).toLowerCase();
+    if (!haveEmails.has(v)) { emailAddresses.push(e); haveEmails.add(v); }
+  }
+  const organizations = ex.organizations.length
+    ? ex.organizations.map(o => ({ name: o.name, department: o.department, title: o.title, type: o.type }))
+    : want.organizations;
+  return { phoneNumbers, emailAddresses, organizations };
+}
+
 export async function runContactsSync() {
   if (running) throw new GoogleContactsError("busy", "연락처 동기화가 이미 진행 중입니다.");
   running = true;
-  const result = { created: 0, updated: 0, unchanged: 0, failed: 0, notInErpAnymore: 0, skippedNoPhoneOrEmail: 0, errors: [] as string[] };
+  const result = {
+    created: 0, linked: 0, updated: 0, unchanged: 0, failed: 0,
+    notInErpAnymore: 0, skippedNoPhoneOrEmail: 0, errors: [] as string[],
+  };
   try {
     const people = await getPeopleClient();
     const plan = await buildPlan(people);
     result.unchanged = plan.unchanged;
     result.notInErpAnymore = plan.stale;
     result.skippedNoPhoneOrEmail = plan.skipped;
-    if (plan.creates.length === 0 && plan.updates.length === 0) return result;
+    if (!plan.creates.length && !plan.links.length && !plan.fullUpdates.length && !plan.mergeUpdates.length) return result;
 
     const groups = await ensureGroups(people, true);
     const membershipsFor = (e: Entry, keep: string[] = []) => {
@@ -424,13 +500,18 @@ export async function runContactsSync() {
       if (g) names.add(g);
       return Array.from(names).map(contactGroupResourceName => ({ contactGroupMembership: { contactGroupResourceName } }));
     };
-    const clientDataFor = (e: Entry, other: { key: string; value: string }[] = []) => [
+    const clientDataFor = (e: Entry, linked: boolean, other: { key: string; value: string }[] = []) => [
       ...other,
       { key: KEY_FIELD, value: e.key },
       { key: HASH_FIELD, value: hashOf(e) },
+      ...(linked ? [{ key: MODE_FIELD, value: "linked" }] : []),
     ];
+    const markTouched = (keys: string[]) => {
+      const now = Date.now();
+      for (const k of keys) recentlyTouched.set(k, now);
+    };
 
-    // 생성 (같은 사용자에 대한 변경 요청은 순차로 보내야 함)
+    // 새로 만들기 (같은 사용자에 대한 변경 요청은 순차로 보내야 함)
     for (let i = 0; i < plan.creates.length; i += BATCH_SIZE) {
       const chunk = plan.creates.slice(i, i + BATCH_SIZE);
       try {
@@ -438,19 +519,16 @@ export async function runContactsSync() {
           requestBody: {
             readMask: "names,clientData",
             contacts: chunk.map(e => ({
-              contactPerson: { ...desiredFields(e), clientData: clientDataFor(e), memberships: membershipsFor(e) },
+              contactPerson: { ...desiredFields(e), clientData: clientDataFor(e, false), memberships: membershipsFor(e) },
             })),
           },
         });
-        const createdKeys = new Set(
-          (res.data.createdPeople || [])
-            .map(c => c.person?.clientData?.find(d => d.key === KEY_FIELD)?.value)
-            .filter((k): k is string => !!k),
-        );
-        const now = Date.now();
-        createdKeys.forEach(k => recentlyCreated.set(k, now));
-        result.created += createdKeys.size;
-        result.failed += chunk.length - createdKeys.size;
+        const createdKeys = (res.data.createdPeople || [])
+          .map(c => c.person?.clientData?.find(d => d.key === KEY_FIELD)?.value)
+          .filter((k): k is string => !!k);
+        markTouched(createdKeys);
+        result.created += createdKeys.length;
+        result.failed += chunk.length - createdKeys.length;
       } catch (err) {
         result.failed += chunk.length;
         result.errors.push(explainGoogleError(err).message);
@@ -458,31 +536,41 @@ export async function runContactsSync() {
       await sleep(1000);
     }
 
-    // 수정 (ERP 내용이 바뀐 것만)
-    for (let i = 0; i < plan.updates.length; i += BATCH_SIZE) {
-      const chunk = plan.updates.slice(i, i + BATCH_SIZE);
-      const contacts: Record<string, people_v1.Schema$Person> = {};
-      for (const { entry, existing } of chunk) {
-        contacts[existing.resourceName] = {
-          ...desiredFields(entry),
-          etag: existing.etag,
-          clientData: clientDataFor(entry, existing.otherClientData),
-          memberships: membershipsFor(entry, existing.memberships),
-        };
+    // 수정 — 덮어쓰기(ERP가 만든 것)와 보태기(기존 연락처 연결)는 updateMask가 달라 따로 보낸다
+    const runUpdates = async (pairs: Pair[], mode: "full" | "merge", counter: "updated" | "linked") => {
+      for (let i = 0; i < pairs.length; i += BATCH_SIZE) {
+        const chunk = pairs.slice(i, i + BATCH_SIZE);
+        const contacts: Record<string, people_v1.Schema$Person> = {};
+        for (const { entry, existing } of chunk) {
+          contacts[existing.resourceName] = {
+            ...(mode === "full" ? desiredFields(entry) : mergedFields(entry, existing)),
+            etag: existing.etag,
+            clientData: clientDataFor(entry, mode === "merge", existing.otherClientData),
+            memberships: membershipsFor(entry, existing.memberships),
+          };
+        }
+        try {
+          const res = await people.people.batchUpdateContacts({
+            requestBody: {
+              contacts,
+              updateMask: mode === "full" ? FULL_UPDATE_MASK : MERGE_UPDATE_MASK,
+              readMask: "names",
+            },
+          });
+          const n = Object.keys(res.data.updateResult || {}).length;
+          markTouched(chunk.map(c => c.entry.key));
+          result[counter] += n;
+          result.failed += chunk.length - n;
+        } catch (err) {
+          result.failed += chunk.length;
+          result.errors.push(explainGoogleError(err).message);
+        }
+        await sleep(1000);
       }
-      try {
-        const res = await people.people.batchUpdateContacts({
-          requestBody: { contacts, updateMask: UPDATE_MASK, readMask: "names" },
-        });
-        const n = Object.keys(res.data.updateResult || {}).length;
-        result.updated += n;
-        result.failed += chunk.length - n;
-      } catch (err) {
-        result.failed += chunk.length;
-        result.errors.push(explainGoogleError(err).message);
-      }
-      await sleep(1000);
-    }
+    };
+    await runUpdates(plan.links, "merge", "linked");
+    await runUpdates(plan.fullUpdates, "full", "updated");
+    await runUpdates(plan.mergeUpdates, "merge", "updated");
     return result;
   } catch (err) {
     throw explainGoogleError(err);
