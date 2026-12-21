@@ -582,3 +582,58 @@ export async function runContactsSync() {
     running = false;
   }
 }
+
+// ---------- 분석용: 구글 연락처 전체 읽기 (수정 없음) ----------
+
+const EXPORT_FIELDS = [
+  "names", "nicknames", "phoneNumbers", "emailAddresses", "organizations", "memberships", "metadata",
+  "biographies", "addresses", "urls", "photos", "userDefined", "birthdays", "events", "externalIds",
+  "miscKeywords", "occupations", "imClients", "clientData",
+].join(",");
+
+export async function exportGoogleContactsForAnalysis() {
+  try {
+    const people = await getPeopleClient();
+    const groupsRes = await people.contactGroups.list({ pageSize: 1000, groupFields: "name,groupType,memberCount" });
+    const groups = (groupsRes.data.contactGroups || []).map(g => ({
+      rn: g.resourceName, name: g.formattedName || g.name, type: g.groupType, count: g.memberCount ?? 0,
+    }));
+    const contacts: any[] = [];
+    let pageToken: string | undefined;
+    do {
+      const res = await people.people.connections.list({
+        resourceName: "people/me", pageSize: 1000, pageToken, personFields: EXPORT_FIELDS,
+      });
+      for (const p of res.data.connections || []) {
+        const n = p.names?.[0];
+        contacts.push({
+          rn: p.resourceName,
+          name: n?.displayName || null,
+          given: n?.givenName || null,
+          family: n?.familyName || null,
+          nick: p.nicknames?.map(x => x.value) || [],
+          phones: (p.phoneNumbers || []).map(x => ({ v: x.value, t: x.type, c: x.canonicalForm })),
+          emails: (p.emailAddresses || []).map(x => ({ v: x.value, t: x.type })),
+          orgs: (p.organizations || []).map(x => ({ name: x.name, title: x.title, dept: x.department })),
+          groups: (p.memberships || []).map(m => m.contactGroupMembership?.contactGroupResourceName).filter(Boolean),
+          sources: (p.metadata?.sources || []).map(s => ({ type: s.type, updated: s.updateTime })),
+          bio: (p.biographies?.[0]?.value || "").slice(0, 400) || null,
+          addresses: (p.addresses || []).map(a => a.formattedValue || [a.city, a.streetAddress].filter(Boolean).join(" ")).slice(0, 2),
+          urls: (p.urls || []).map(u => u.value),
+          photo: (p.photos || []).some(ph => !ph.default),
+          userDefined: (p.userDefined || []).map(u => ({ k: u.key, v: u.value })),
+          birthday: !!p.birthdays?.length,
+          events: (p.events || []).map(e => e.type),
+          externalIds: (p.externalIds || []).map(e => ({ t: e.type, v: e.value })),
+          misc: (p.miscKeywords || []).map(m => ({ t: m.type, v: m.value })),
+          ims: (p.imClients || []).map(i => i.protocol),
+          erpKey: p.clientData?.find(d => d.key === KEY_FIELD)?.value || null,
+        });
+      }
+      pageToken = res.data.nextPageToken || undefined;
+    } while (pageToken);
+    return { fetchedAt: new Date().toISOString(), total: contacts.length, groups, contacts };
+  } catch (err) {
+    throw explainGoogleError(err);
+  }
+}

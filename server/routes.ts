@@ -9126,6 +9126,16 @@ export async function registerRoutes(
     }
   });
 
+  // 구글 연락처 전체 읽기 (정리·분석용, 수정 없음)
+  app.get("/api/google/contacts/export", requireAuth, async (_req, res) => {
+    try {
+      const { exportGoogleContactsForAnalysis } = await import("./google-contacts");
+      res.json(await exportGoogleContactsForAnalysis());
+    } catch (err: any) {
+      res.status(502).json({ message: err.message, reason: err.reason, detail: err.detail });
+    }
+  });
+
   app.post("/api/google/contacts/sync", requireAuth, async (_req, res) => {
     try {
       const { runContactsSync } = await import("./google-contacts");
