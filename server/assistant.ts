@@ -1,11 +1,15 @@
-// ERP AI 비서 (1단계: 조회·분석 전용)
+// ERP AI 비서: 조회·분석 + 초안 작성
 // - Claude API 도구 호출(tool use) 루프를 이 서버에서 직접 돌린다.
-// - 도구는 전부 읽기 전용. 수정은 다음 단계에서 "제안 → 확인 → 실행"으로 추가.
+// - 도구는 전부 DB를 바꾸지 않는다. 초안 도구(draft_*)는 '제안 카드' 데이터만 만들고,
+//   저장·메일 발송은 사용자가 화면의 카드 버튼으로 기존 API를 직접 호출한다(제안 → 확인 → 실행).
 // - 대화 기록은 클라이언트가 들고 있다가 매 요청마다 통째로 보낸다(서버는 무상태).
 import Anthropic from "@anthropic-ai/sdk";
 import type { Express, Request, Response } from "express";
 import { pool } from "./db";
-import { receivablesReport, unissuedInvoicesReport } from "./assistant-reports";
+import { readOnly, receivablesReport, unissuedInvoicesReport } from "./assistant-reports";
+import { draftPurchaseOrder } from "./assistant-drafts";
+import { companyLookup, vendorProfile } from "./company-match";
+import { normalizeCompanyName } from "@shared/company-name";
 
 type MessageParam = Anthropic.Beta.BetaMessageParam;
 type Tool = Anthropic.Beta.BetaTool;
@@ -47,12 +51,36 @@ function getClient(): Anthropic | null {
 const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP의 업무 비서다. 사용자 질문 앞의 [오늘: YYYY-MM-DD]가 오늘 날짜(KST)다.
 사용자는 사내 직원이고 한국어로 묻는다. 한국어로 간결하게 답한다.
 
-## 지금 할 수 있는 일 (1단계)
-- 도구로 ERP 데이터를 **조회·분석만** 한다. 데이터를 바꾸는 도구는 아직 없다.
-- 수정·숨김·삭제·발주서 생성 요청을 받으면: 조회로 근거를 확인한 뒤, 바꿀 대상과 바꿀 값을 표로 정리한 "변경안"을 제시하고,
-  "수정 기능은 아직 연결되지 않았습니다. 이 변경안대로 ERP 화면에서 직접 반영하거나, 다음 단계에서 자동 반영 기능을 붙일 수 있습니다"라고 안내한다.
+## 지금 할 수 있는 일
+- 도구로 ERP 데이터를 조회·분석한다. 너는 데이터를 직접 저장·수정·삭제하거나 메일을 보낼 수 없다.
+- **발주서 작성 요청**("~ 발주서 만들어줘", "~에 ~ 몇 개 발주")은 draft_purchase_order로 초안 카드를 만든다.
+  - 매입처·품목·수량은 사용자가 말한 그대로 넘긴다. 단가를 말하지 않았으면 비워 두면 도구가 최근 발주 단가·기준 단가로 채운다.
+  - 납품 예정일은 "다음 주 금요일" 같은 말을 오늘 날짜 기준 YYYY-MM-DD로 바꿔 넘긴다. 말이 없으면 비워 둔다(카드에서 입력).
+  - 프로젝트 번호를 말하면 project_number로 넘긴다(발주 설명에 들어간다).
+  - memo(메모)는 발주서 PDF '비고'로 업체에 인쇄된다. 사용자가 메모·비고에 넣으라고 한 문구만 넣고, 네 해석·확인사항은 답변에만 쓴다.
+  - 고쳐 달라고 하면 바뀐 내용으로 draft_purchase_order를 다시 불러 새 카드를 만든다.
+  - 답변은 짧게: 매입처, 품목 요약, 합계, 확인할 점(warnings). 저장·발송은 사용자가 카드의 [발주서 저장] → [메일 보내기]로 한다고 한 줄 안내한다. 저장됐다·보냈다고 말하지 않는다.
+- 그 밖의 수정·숨김·삭제 요청은: 조회로 근거를 확인한 뒤 바꿀 대상과 값을 표로 정리한 "변경안"을 제시하고,
+  "이 수정은 아직 AI 비서에 연결되지 않았습니다. ERP 화면에서 직접 반영해 주세요"라고 안내한다.
 - 추측으로 숫자를 만들지 않는다. 모르면 조회하고, 조회로도 알 수 없으면 모른다고 말한다.
 - 판단 기준(예: "필요없는 부품"의 기준, "이상한 단가"의 기준)은 답변에 짧게 밝힌다. 기준이 애매하면 기준안을 제시하고 사용자에게 확인받는다.
+
+## 첨부(이미지·PDF·엑셀)
+- 사용자는 캡처 이미지·PDF·엑셀(글자로 바뀐 표)을 "[첨부 N: 파일명]"과 함께 보낼 수 있다. 내용을 읽고 요청을 처리한다. 가리킬 때는 "첨부 1"처럼 쓴다.
+- 읽은 숫자·이름·날짜는 그대로 옮기고, 흐리거나 잘려서 확실하지 않은 칸은 "확인 필요"로 표시한다. 읽지 못한 값을 지어내지 않는다.
+- 은행 거래내역·세금계산서 캡처로 "기록해 줘/처리해 줘"라고 하면: 아직 저장 도구가 없다. 읽은 내용을 표로 정리하고, ERP에 이미 있는 건(계산서·수금·은행거래)과 조회로 대조해 "새로 넣을 것 / 이미 있는 것 / 확인 필요"로 나눠 보여준다.
+- 발주서 요청이 첨부(견적서·도면 캡처 등)에 있으면 거기서 업체·품목·수량·단가를 읽어 draft_purchase_order를 부른다.
+- "[첨부 원본 없음: ...]"은 새로고침으로 원본이 사라진 첨부다. 내용이 필요하면 다시 넣어 달라고 한다.
+
+## 업체명 (발주서·계산서·프로젝트·인콰이어리 공통)
+- 사용자가 말한 업체명은 오타·줄임말일 수 있다(예: '선우하이텍' = 거래처 목록의 '선우하이테크'일 수 있음).
+- 조회에 업체명이 들어가면 먼저 find_company로 확인한다. exact_match가 있으면 그 표기로 조회한다. query_db의 ILIKE 결과가 비었을 때도 find_company로 확인한다.
+- exact_match가 없으면 **임의로 하나를 골라 진행하지 않는다.** 후보를 표기·종류·사용 건수와 함께 짧게 보여주고, 답변 마지막 줄에 정확히 이 형식으로 붙인다:
+  [업체 선택] 후보1 | 후보2 | 후보3
+  (화면이 버튼으로 바꿔 주고, 사용자가 누르면 "업체는 '후보1'입니다"라는 말이 온다. 그러면 그 표기로 원래 요청을 이어서 처리한다.)
+- 발주서 초안은 draft_purchase_order에 사용자가 말한 이름을 그대로 넘긴다(카드가 비슷한 이름 후보 버튼을 보여준다). 이때는 [업체 선택] 줄을 붙이지 않는다.
+- 조회 도구가 no_match와 candidates를 주면 위와 같이 후보를 보여주고 고르게 한다.
+- "어디가 뭐 하는 업체야", "호퍼 가공 어디서 했지" 같은 질문은 vendor_profile을 쓴다. 업체가 하는 일은 과거 발주로 추정한 것이라고 밝힌다.
 
 ## 답변 형식
 - 목록은 마크다운 표(| 열 | 열 |)로, 행이 많으면 상위 20개만 보여주고 전체 건수를 적는다.
@@ -86,14 +114,34 @@ const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP�
 - 돈·수금·미수·세금 금액을 확정하거나 계산서와 입금을 맞춰 보는 답
 - 여러 건을 바꾸는 변경안(숨김·단가 수정 등) 또는 처리 방침·정책 판단
 - 조회 결과끼리 맞지 않거나, 데이터 해석이 애매하거나, 네 답에 확신이 낮을 때
-단순 조회·목록·건수 질문에는 붙이지 않는다. 이 줄 외에는 검토 모드 이야기를 하지 않는다.`;
+단순 조회·목록·건수 질문과, 단가 경고가 없는 발주서 초안에는 붙이지 않는다. 이 줄 외에는 검토 모드 이야기를 하지 않는다.`;
 
-// 새 사용자 질문(문자열)에만 오늘 날짜를 붙인다. 이미 붙어 있으면(정밀 재실행 등) 그대로.
+// 새 사용자 질문에만 오늘 날짜를 붙인다. 이미 붙어 있으면(정밀 재실행 등) 그대로.
+// 첨부가 있는 질문(블록 배열)은 마지막 글자 블록(질문)에 붙인다.
 function withToday(messages: MessageParam[]): MessageParam[] {
   const last = messages[messages.length - 1];
-  if (last?.role !== "user" || typeof last.content !== "string" || last.content.startsWith("[오늘:")) return messages;
+  if (last?.role !== "user") return messages;
   const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Seoul" });
-  return [...messages.slice(0, -1), { role: "user", content: `[오늘: ${today}]\n${last.content}` }];
+  if (typeof last.content === "string") {
+    if (last.content.startsWith("[오늘:")) return messages;
+    return [...messages.slice(0, -1), { role: "user", content: `[오늘: ${today}]\n${last.content}` }];
+  }
+  const blocks = last.content;
+  if (blocks.some((b) => b.type === "tool_result")) return messages;
+  const idx = blocks.map((b) => b.type).lastIndexOf("text");
+  const tb = blocks[idx] as Anthropic.Beta.BetaTextBlockParam | undefined;
+  if (!tb || tb.text.startsWith("[오늘:")) return messages;
+  const content = blocks.map((b, i) => (i === idx ? { ...tb, text: `[오늘: ${today}]\n${tb.text}` } : b));
+  return [...messages.slice(0, -1), { role: "user", content }];
+}
+
+// 대화 전체의 이미지·PDF 블록 수(20개 넘으면 API가 이미지 크기 제한을 더 엄격하게 적용)
+const MAX_MEDIA_BLOCKS = 20;
+function mediaCount(messages: MessageParam[]): number {
+  let n = 0;
+  for (const m of messages)
+    if (Array.isArray(m.content)) for (const b of m.content) if (b.type === "image" || b.type === "document") n++;
+  return n;
 }
 
 // ───────────────────────── 도구 정의 ─────────────────────────
@@ -175,6 +223,75 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         months: { type: "integer", description: "기준 개월 수. 기본 12." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "draft_purchase_order",
+    description:
+      "발주서 초안(제안 카드)을 만든다. 저장하지 않는다. 매입처를 거래처 목록에서 찾고(못 찾으면 후보), 품목을 구매품목 마스터와 맞추며, " +
+      "단가가 없으면 최근 발주 단가 → 기준 단가로 채운다. 결제조건·담당자·납품장소·하자보증은 회사 기본값. 단가 차이·외화·미등록 품목 등 경고를 준다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        vendor: { type: "string", description: "매입처 이름(사용자가 말한 그대로)." },
+        items: {
+          type: "array",
+          description: "발주 품목.",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "품목명" },
+              spec: { type: "string", description: "규격(말했으면)" },
+              quantity: { type: "integer", description: "수량" },
+              unit_price: { type: "integer", description: "원화 단가(사용자가 말한 경우만)" },
+              item_code: { type: "string", description: "품목코드(알면)" },
+            },
+            required: ["name", "quantity"],
+            additionalProperties: false,
+          },
+        },
+        expected_delivery_date: { type: "string", description: "납품(입고) 예정일 YYYY-MM-DD" },
+        project_number: { type: "string", description: "관련 프로젝트 번호(예: 26-41)" },
+        description: { type: "string", description: "발주 설명(없으면 프로젝트 번호 + 품목명으로 자동)" },
+        payment_terms: { type: "string", description: "결제조건(말했으면). 없으면 매입처·회사 기본값" },
+        status: { type: "string", enum: ["일반", "수입"], description: "수입 발주면 '수입'. 기본 '일반'" },
+        memo: {
+          type: "string",
+          description:
+            "발주서 PDF의 '비고'로 인쇄돼 업체에 그대로 전달된다. 사용자가 메모·비고에 넣으라고 한 문구만 넣는다. 네 해석·확인사항·요청 요약은 넣지 않는다.",
+        },
+      },
+      required: ["vendor", "items"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "find_company",
+    description:
+      "업체명이 정확한지 확인하고 비슷한 이름 후보를 준다(예: '선우하이텍' → '선우하이테크'). 거래처 목록(매입처·고객사)과 발주서·계산서·프로젝트·인콰이어리에 쓰인 이름을 함께 본다. " +
+      "score 1 = 법인격·공백만 다른 같은 이름. 각 후보에 어디서 몇 번 쓰였는지(usage)를 준다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "사용자가 말한 업체명 그대로" },
+        kind: { type: "string", enum: ["매입처", "고객사", "전체"], description: "발주·매입이면 매입처, 영업·매출·프로젝트면 고객사. 모르면 전체." },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vendor_profile",
+    description:
+      "매입처가 어떤 업체인지 과거 발주로 요약한다: 발주 건수·기간·합계, 자주 발주한 품목, 최근 발주 설명, 거래처 메모. " +
+      "vendor 대신 keyword를 주면 그 품목·작업(예: '호퍼', '가공')을 어느 매입처에 발주했는지 업체별로 묶어 준다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        vendor: { type: "string", description: "매입처 이름(정확한 표기, 모르면 먼저 find_company)" },
+        keyword: { type: "string", description: "품목·작업 키워드(품목명·규격·발주 설명에서 찾음)" },
       },
       additionalProperties: false,
     },
@@ -359,11 +476,29 @@ export async function runTool(name: string, input: any): Promise<unknown> {
       );
     }
 
-    case "receivables_report":
-      return receivablesReport(input);
+    case "draft_purchase_order":
+      return draftPurchaseOrder(input);
 
-    case "unissued_invoices_report":
-      return unissuedInvoicesReport(input);
+    case "find_company":
+      return readOnly((c) => companyLookup(c, String(input?.name ?? ""), input?.kind ?? "전체"));
+
+    case "vendor_profile":
+      return readOnly((c) => vendorProfile(c, input ?? {}));
+
+    case "receivables_report":
+    case "unissued_invoices_report": {
+      // 거래처 조건이 어떤 계산서에도 안 맞으면 빈 결과 대신 비슷한 이름 후보를 돌려준다
+      const cust = typeof input?.customer === "string" ? normalizeCompanyName(input.customer) : "";
+      if (cust) {
+        const miss = await readOnly(async (c) => {
+          const names = (await c.query(`SELECT DISTINCT company_name FROM sales_invoices WHERE company_name IS NOT NULL`)).rows;
+          if (names.some((r: any) => normalizeCompanyName(r.company_name).includes(cust))) return null;
+          return companyLookup(c, input.customer, "고객사");
+        });
+        if (miss) return { no_match: true, message: `'${input.customer}' 이름의 매출계산서가 없습니다.`, ...miss };
+      }
+      return name === "receivables_report" ? receivablesReport(input) : unissuedInvoicesReport(input);
+    }
 
     default:
       throw new Error(`알 수 없는 도구: ${name}`);
@@ -432,6 +567,10 @@ async function chat(req: Request, res: Response) {
   const incoming = req.body?.messages;
   if (!Array.isArray(incoming) || incoming.length === 0 || incoming[incoming.length - 1]?.role !== "user") {
     return res.status(400).json({ message: "messages가 올바르지 않습니다." });
+  }
+
+  if (mediaCount(incoming) > MAX_MEDIA_BLOCKS) {
+    return res.status(400).json({ message: `한 대화에 이미지·PDF는 ${MAX_MEDIA_BLOCKS}개까지입니다. [새 대화]로 시작해 주세요.` });
   }
 
   const mode: Mode = req.body?.mode === "precise" ? "precise" : "fast";

@@ -4,7 +4,7 @@ import type { PoolClient } from "pg";
 import { pool } from "./db";
 import { normalizeCompanyName } from "@shared/company-name";
 
-async function readOnly<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
+export async function readOnly<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
   const conn = await pool.connect();
   try {
     await conn.query("BEGIN READ ONLY");
