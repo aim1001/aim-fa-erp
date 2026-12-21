@@ -3,6 +3,8 @@ import { google } from "googleapis";
 const SCOPES = [
   "https://www.googleapis.com/auth/calendar",
   "https://www.googleapis.com/auth/tasks",
+  // 구글 연락처(People API) — 고객사·거래처 담당자 동기화용
+  "https://www.googleapis.com/auth/contacts",
 ];
 
 export function isGoogleOAuthConfigured(): boolean {
