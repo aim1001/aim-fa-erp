@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Sparkles, Send, RotateCcw, Loader2, Paperclip, X, FileText, ImageIcon } from "lucide-react";
 import { queryClient } from "@/lib/queryClient";
 import { PurchaseOrderDraftCard, type PoDraft } from "./assistant-po-card";
+import { InquiryDraftCard, InquiryUpdateCard, type InquiryDraft, type InquiryUpdateDraft } from "./assistant-inquiry-card";
 import {
   ACCEPT,
   LIMITS,
@@ -26,8 +27,10 @@ type ApiMessage = { role: "user" | "assistant"; content: string | ApiBlock[] };
 type Bubble =
   | { role: "user"; text: string; attachments: ShownAttachment[] }
   | { role: "assistant"; text: string }
-  | { role: "card"; draft: PoDraft };
+  | { role: "card"; draft: Draft };
 type Mode = "fast" | "precise";
+type Draft = PoDraft | InquiryDraft | InquiryUpdateDraft;
+const DRAFT_KINDS = ["purchase_order", "inquiry", "inquiry_update"];
 type Usage = {
   configured: boolean;
   current: { month: string; calls: number; cost_usd: number };
@@ -68,6 +71,7 @@ function modelLabel(model: string): string {
 
 const EXAMPLES = [
   "플로우에 방진고무 20개 발주서 만들어줘. 납기 다음 주 금요일",
+  "엘로이텍 이지현 님 전화 — 캡 정렬 피더 2대 문의, 1월 말 견적 요청",
   "미수금 정리해줘",
   "가격이 이상하게 들어간 부품 찾아줘",
   "1년 넘게 발주 안 한 부품 목록 보여줘",
@@ -84,11 +88,11 @@ function loadHistory(): ApiMessage[] {
 }
 
 // 초안 도구 결과(tool_result)에 담긴 제안 카드 데이터
-function draftOf(block: ApiBlock): PoDraft | null {
+function draftOf(block: ApiBlock): Draft | null {
   if (block.type !== "tool_result" || typeof block.content !== "string" || !block.content.startsWith("{")) return null;
   try {
     const d = JSON.parse(block.content)?.proposal;
-    return d?.kind === "purchase_order" ? d : null;
+    return DRAFT_KINDS.includes(d?.kind) ? d : null;
   } catch {
     return null;
   }
@@ -97,7 +101,7 @@ function draftOf(block: ApiBlock): PoDraft | null {
 // 화면에 보여줄 말풍선만 추린다(도구 호출·결과 블록은 숨김). 초안 카드는 그 다음 AI 답변 아래에 붙인다.
 function bubbles(history: ApiMessage[]): Bubble[] {
   const out: Bubble[] = [];
-  let pending: PoDraft[] = [];
+  let pending: Draft[] = [];
   const flush = () => {
     for (const d of pending) out.push({ role: "card", draft: d });
     pending = [];
@@ -353,7 +357,7 @@ export function AssistantPanel() {
         <SheetHeader className="p-3 border-b space-y-1">
           <div className="flex items-center gap-2 pr-6">
             <SheetTitle className="text-base">AI 비서</SheetTitle>
-            <span className="text-[11px] text-muted-foreground">조회·분석 · 발주서 초안</span>
+            <span className="text-[11px] text-muted-foreground">조회·분석 · 발주서·인콰이어리 초안</span>
             <div className="ml-2 flex rounded-md border text-[11px] overflow-hidden" data-testid="toggle-assistant-mode">
               {(["fast", "precise"] as const).map((m) => (
                 <button
@@ -400,7 +404,13 @@ export function AssistantPanel() {
           )}
           {shown.map((b, i) =>
             b.role === "card" ? (
-              <PurchaseOrderDraftCard key={b.draft.id} draft={b.draft} />
+              b.draft.kind === "inquiry" ? (
+                <InquiryDraftCard key={b.draft.id} draft={b.draft} />
+              ) : b.draft.kind === "inquiry_update" ? (
+                <InquiryUpdateCard key={b.draft.id} draft={b.draft} />
+              ) : (
+                <PurchaseOrderDraftCard key={b.draft.id} draft={b.draft} />
+              )
             ) : b.role === "user" ? (
               <div key={i} className="flex flex-col items-end gap-1">
                 {b.attachments.length > 0 && (

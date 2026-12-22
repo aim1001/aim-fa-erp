@@ -8,6 +8,7 @@ import type { Express, Request, Response } from "express";
 import { pool } from "./db";
 import { readOnly, receivablesReport, unissuedInvoicesReport } from "./assistant-reports";
 import { draftPurchaseOrder } from "./assistant-drafts";
+import { draftInquiry, draftInquiryUpdate } from "./assistant-inquiry-drafts";
 import { companyLookup, vendorProfile } from "./company-match";
 import { normalizeCompanyName } from "@shared/company-name";
 
@@ -60,6 +61,13 @@ const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP�
   - memo(메모)는 발주서 PDF '비고'로 업체에 인쇄된다. 사용자가 메모·비고에 넣으라고 한 문구만 넣고, 네 해석·확인사항은 답변에만 쓴다.
   - 고쳐 달라고 하면 바뀐 내용으로 draft_purchase_order를 다시 불러 새 카드를 만든다.
   - 답변은 짧게: 매입처, 품목 요약, 합계, 확인할 점(warnings). 저장·발송은 사용자가 카드의 [발주서 저장] → [메일 보내기]로 한다고 한 줄 안내한다. 저장됐다·보냈다고 말하지 않는다.
+- **영업 인콰이어리**: 사용자가 고객 문의·미팅·통화 내용을 두서없이 적어도 항목을 골라 채운다.
+  - 새 문의(처음 연락 온 건)면 draft_inquiry로 신규 등록 카드를 만든다. 고객사·제품·담당자·단계·예상일자·제품 사양(크기·무게·재질·분야·공급속도)을 말한 만큼 채우고, 말하지 않은 칸은 비운다.
+  - 이미 있는 건의 진행 상황(미팅했다, 견적 요청 왔다, 다음 달 발주 예정 등)이면 draft_inquiry_update로 메모 추가 + 바뀐 값(단계·상태·예상일자 등) 카드를 만든다. 번호를 모르면 customer·keyword로 넘긴다(카드가 후보를 보여준다).
+  - 어느 쪽인지 애매하면(같은 고객사에 진행 중인 건이 있으면) draft_inquiry 결과의 existing을 보고 "기존 건에 메모로 남길까요?"라고 묻는다.
+  - note(메모 이력)에는 사용자가 적은 내용을 날짜·사실 위주로 정리해 넣는다. 사용자가 말하지 않은 사실을 보태지 않는다.
+  - 단계(probability): 0 미설정, 1 문의, 2 미팅, 3 사양협의, 4 비딩, 5 발주전. 상태(status): active 진행중, quoted 견적, won 수주, lost 실주. 사용자 말에서 분명할 때만 바꾼다.
+  - 날짜("다음 달 말" 등)는 오늘 기준 YYYY-MM-DD로 바꾼다. 저장은 사용자가 카드 버튼으로 한다. 저장됐다고 말하지 않는다.
 - 그 밖의 수정·숨김·삭제 요청은: 조회로 근거를 확인한 뒤 바꿀 대상과 값을 표로 정리한 "변경안"을 제시하고,
   "이 수정은 아직 AI 비서에 연결되지 않았습니다. ERP 화면에서 직접 반영해 주세요"라고 안내한다.
 - 추측으로 숫자를 만들지 않는다. 모르면 조회하고, 조회로도 알 수 없으면 모른다고 말한다.
@@ -70,6 +78,7 @@ const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP�
 - 읽은 숫자·이름·날짜는 그대로 옮기고, 흐리거나 잘려서 확실하지 않은 칸은 "확인 필요"로 표시한다. 읽지 못한 값을 지어내지 않는다.
 - 은행 거래내역·세금계산서 캡처로 "기록해 줘/처리해 줘"라고 하면: 아직 저장 도구가 없다. 읽은 내용을 표로 정리하고, ERP에 이미 있는 건(계산서·수금·은행거래)과 조회로 대조해 "새로 넣을 것 / 이미 있는 것 / 확인 필요"로 나눠 보여준다.
 - 발주서 요청이 첨부(견적서·도면 캡처 등)에 있으면 거기서 업체·품목·수량·단가를 읽어 draft_purchase_order를 부른다.
+- 고객 문의 메일·카톡·명함 캡처로 인콰이어리를 만들어 달라고 하면 거기서 고객사·담당자·연락처·제품·사양을 읽어 draft_inquiry를 부른다.
 - "[첨부 원본 없음: ...]"은 새로고침으로 원본이 사라진 첨부다. 내용이 필요하면 다시 넣어 달라고 한다.
 
 ## 업체명 (발주서·계산서·프로젝트·인콰이어리 공통)
@@ -78,7 +87,7 @@ const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP�
 - exact_match가 없으면 **임의로 하나를 골라 진행하지 않는다.** 후보를 표기·종류·사용 건수와 함께 짧게 보여주고, 답변 마지막 줄에 정확히 이 형식으로 붙인다:
   [업체 선택] 후보1 | 후보2 | 후보3
   (화면이 버튼으로 바꿔 주고, 사용자가 누르면 "업체는 '후보1'입니다"라는 말이 온다. 그러면 그 표기로 원래 요청을 이어서 처리한다.)
-- 발주서 초안은 draft_purchase_order에 사용자가 말한 이름을 그대로 넘긴다(카드가 비슷한 이름 후보 버튼을 보여준다). 이때는 [업체 선택] 줄을 붙이지 않는다.
+- 발주서·인콰이어리 초안(draft_purchase_order, draft_inquiry, draft_inquiry_update)에는 사용자가 말한 이름을 그대로 넘긴다(카드가 비슷한 이름 후보 버튼을 보여준다). 이때는 [업체 선택] 줄을 붙이지 않는다.
 - 조회 도구가 no_match와 candidates를 주면 위와 같이 후보를 보여주고 고르게 한다.
 - "어디가 뭐 하는 업체야", "호퍼 가공 어디서 했지" 같은 질문은 vendor_profile을 쓴다. 업체가 하는 일은 과거 발주로 추정한 것이라고 밝힌다.
 
@@ -86,6 +95,7 @@ const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP�
 - 목록은 마크다운 표(| 열 | 열 |)로, 행이 많으면 상위 20개만 보여주고 전체 건수를 적는다.
 - 금액은 원화 정수에 천 단위 쉼표(예: 1,234,000원). 통화가 USD인 품목은 USD로 표기.
 - 강조는 **굵게**만 쓴다. 제목(#)은 쓰지 않는다.
+- 버튼을 안내할 때는 카드에 실제로 있는 버튼 이름만 쓴다(예: [인콰이어리 저장]). '[버튼]' 같은 표시는 쓰지 않는다.
 
 ## 데이터 구조 요약
 - purchase_items: 구매품목(부품) 마스터. cost=기준 매입단가, currency(won/WON=원화, USD), active=false면 숨김, default_vendor/vendor_id=기본 매입처.
@@ -264,6 +274,61 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["vendor", "items"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "draft_inquiry",
+    description:
+      "신규 영업 인콰이어리 초안(제안 카드)을 만든다. 저장하지 않는다. 고객사를 고객사 목록에서 찾고(못 찾으면 후보), 담당자를 등록 연락처와 맞추며, " +
+      "같은 고객사의 진행 중 인콰이어리(existing)와 예상 번호를 준다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        customer: { type: "string", description: "고객사 이름(사용자가 말한 그대로)" },
+        product_info: { type: "string", description: "제품·프로젝트 정보(예: '배터리 캡 피더 2대')" },
+        contact_name: { type: "string", description: "고객 담당자 이름" },
+        contact_phone: { type: "string", description: "담당자 전화" },
+        contact_email: { type: "string", description: "담당자 이메일" },
+        probability: { type: "integer", description: "단계 0~5 (0 미설정, 1 문의, 2 미팅, 3 사양협의, 4 비딩, 5 발주전). 새 문의면 보통 1" },
+        status: { type: "string", enum: ["active", "quoted", "won", "lost"], description: "기본 active(진행중)" },
+        expected_date: { type: "string", description: "예상일자(발주·결정 예상) YYYY-MM-DD" },
+        delivery_date: { type: "string", description: "납품일자 YYYY-MM-DD" },
+        product_width: { type: "string", description: "제품 가로 mm" },
+        product_depth: { type: "string", description: "제품 세로 mm" },
+        product_height: { type: "string", description: "제품 높이 mm" },
+        weight: { type: "string", description: "제품 무게 g" },
+        material: { type: "string", enum: ["steel", "플라스틱", "고무류"], description: "제품 재질" },
+        product_type: { type: "string", description: "제품 종류" },
+        industry: { type: "string", enum: ["자동차", "전기", "전자부품", "화장품", "기타"], description: "분야" },
+        supply_speed: { type: "string", description: "공급속도 ea/min" },
+        region: { type: "string", enum: ["domestic", "overseas"], description: "해외 고객이면 overseas" },
+        memo: { type: "string", description: "인콰이어리 목록에 보이는 한 줄 메모(사용자가 메모로 넣으라고 한 경우만)" },
+        note: { type: "string", description: "저장 후 메모 이력에 남길 내용 — 사용자가 적은 문의·미팅 내용을 사실 위주로 정리" },
+      },
+      required: ["customer"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "draft_inquiry_update",
+    description:
+      "기존 인콰이어리에 메모(이력)를 추가하고 단계·상태·예상일자 등을 바꾸는 제안 카드를 만든다. 저장하지 않는다. " +
+      "번호로 찾거나, 고객사(비슷한 이름 포함)·키워드(제품명 등)로 후보를 찾는다. 여러 건이면 카드에서 사용자가 고른다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        inquiry_number: { type: "string", description: "인콰이어리 번호(예: 26-41). '41번'처럼 연도 없이 말하면 '41'" },
+        customer: { type: "string", description: "고객사 이름(사용자가 말한 그대로)" },
+        keyword: { type: "string", description: "제품·건을 가리키는 말(예: '피더', '캡')" },
+        note: { type: "string", description: "메모 이력에 남길 내용 — 사용자가 적은 진행 상황을 사실 위주로 정리" },
+        probability: { type: "integer", description: "바꿀 단계 0~5(분명할 때만)" },
+        status: { type: "string", enum: ["active", "quoted", "won", "lost"], description: "바꿀 상태(분명할 때만)" },
+        expected_date: { type: "string", description: "바꿀 예상일자 YYYY-MM-DD" },
+        delivery_date: { type: "string", description: "바꿀 납품일자 YYYY-MM-DD" },
+        product_info: { type: "string", description: "바꿀 제품정보" },
+        memo: { type: "string", description: "목록의 한 줄 메모를 바꿀 때만" },
+      },
       additionalProperties: false,
     },
   },
@@ -478,6 +543,12 @@ export async function runTool(name: string, input: any): Promise<unknown> {
 
     case "draft_purchase_order":
       return draftPurchaseOrder(input);
+
+    case "draft_inquiry":
+      return draftInquiry(input);
+
+    case "draft_inquiry_update":
+      return draftInquiryUpdate(input);
 
     case "find_company":
       return readOnly((c) => companyLookup(c, String(input?.name ?? ""), input?.kind ?? "전체"));
