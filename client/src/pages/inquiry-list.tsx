@@ -315,6 +315,8 @@ export default function InquiryList() {
       if (detailParam) {
         const params = new URLSearchParams(searchString);
         params.delete("detail");
+        params.delete("tab");
+        params.delete("quote");
         const qs = params.toString();
         navigate(qs ? `${basePath}?${qs}` : basePath, { replace: true });
       }

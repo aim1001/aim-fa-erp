@@ -147,7 +147,7 @@ function Header({ title, saved, right }: { title: string; saved: SavedState | nu
 function SavedLinks({ saved }: { saved: SavedState }) {
   return (
     <Button size="sm" variant="outline" className="h-7 text-xs" asChild>
-      <a href={`/inquiries?selected=${saved.inquiryId}`} data-testid="link-inquiry-draft-open">
+      <a href={`/inquiries?detail=${saved.inquiryId}`} data-testid="link-inquiry-draft-open">
         <ExternalLink className="h-3 w-3 mr-1" />
         인콰이어리 열기
       </a>
@@ -412,7 +412,7 @@ export function InquiryDraftCard({ draft }: { draft: InquiryDraft }) {
             {existing.map((b) => (
               <div key={b.id} className="flex items-center gap-2">
                 <div className="min-w-0 flex-1">
-                  <a className="underline" href={`/inquiries?selected=${b.id}`} target="_blank" rel="noreferrer">
+                  <a className="underline" href={`/inquiries?detail=${b.id}`} target="_blank" rel="noreferrer">
                     {briefLabel(b)}
                   </a>
                   <div className="text-[11px] text-muted-foreground">{briefMeta(b)}</div>

@@ -1888,7 +1888,11 @@ function BatchEmailDialog({ inquiryId, inquiry, quotationList, open, onOpenChang
 
 export function QuotationSection({ inquiryId, inquiry }: { inquiryId: string; inquiry: Inquiry }) {
   const { toast } = useToast();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // AI 비서 카드의 [견적 화면에서 고치기]로 오면 그 견적을 바로 연다
+  const [selectedId, setSelectedId] = useState<string | null>(() => {
+    const p = new URLSearchParams(window.location.search);
+    return p.get("detail") === inquiryId ? p.get("quote") : null;
+  });
   const [batchEmailOpen, setBatchEmailOpen] = useState(false);
   // 열려 있는 견적의 "저장 안 한 네고·절사 먼저 저장" 함수 (PricingTab이 채운다)
   const pricingFlushRef = useRef<PricingFlush | null>(null);

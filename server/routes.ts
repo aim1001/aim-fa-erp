@@ -34,6 +34,7 @@ import { regenerateExportPlan, nextExportProjectNumber } from "./export-plan";
 import { calcExportRevenue } from "@shared/export-revenue";
 import { registerAssistantRoutes } from "./assistant";
 import { registerStatementRoutes } from "./statements";
+import { registerQuotationDraftRoutes } from "./quotation-create";
 
 declare module "express-session" {
   interface SessionData {
@@ -128,6 +129,8 @@ export async function registerRoutes(
   registerAssistantRoutes(app);
   // 거래명세표 작성·저장·PDF·메일
   registerStatementRoutes(app);
+  // AI 비서 견적 초안 저장
+  registerQuotationDraftRoutes(app);
 
   // 홈페이지 문의는 리드 손실 방지를 위해 관대하게 검증 (필드 누락·이메일 형식오류여도 접수)
   const webInquirySchema = z.object({

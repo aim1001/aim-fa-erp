@@ -2186,7 +2186,7 @@ function InquiryDetailContent({ inquiryId, onClose, onDeleted }: {
           </Button>
         </div>
       </div>
-      <Tabs defaultValue="customer" className="flex-1 flex flex-col min-h-0 [&>[data-state=active]]:flex-1 [&>[data-state=active]]:min-h-0">
+      <Tabs defaultValue={new URLSearchParams(window.location.search).get("tab") === "quotation" ? "quotation" : "customer"} className="flex-1 flex flex-col min-h-0 [&>[data-state=active]]:flex-1 [&>[data-state=active]]:min-h-0">
         <TabsList className="w-full justify-start shrink-0" data-testid="tabs-inquiry-detail">
           <TabsTrigger value="customer" data-testid="tab-customer">고객정보</TabsTrigger>
           <TabsTrigger value="product" data-testid="tab-product">제품정보</TabsTrigger>

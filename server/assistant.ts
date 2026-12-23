@@ -10,6 +10,7 @@ import { readOnly, receivablesReport, unissuedInvoicesReport } from "./assistant
 import { draftPurchaseOrder } from "./assistant-drafts";
 import { draftInquiry, draftInquiryUpdate } from "./assistant-inquiry-drafts";
 import { draftStatement, statementItems } from "./assistant-statement-drafts";
+import { draftQuotation, quotationInfo } from "./assistant-quotation-drafts";
 import { companyLookup, vendorProfile } from "./company-match";
 import { normalizeCompanyName } from "@shared/company-name";
 
@@ -76,6 +77,14 @@ const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP�
   - "한 줄로 묶어서"는 bundles, "중도금 30% 명세표"는 stage, "두 프로젝트 합쳐서"는 project_numbers에 둘 다 넣는다.
   - 금액은 VAT 별도 공급가액이며 사용자가 말한 경우만 amount로 넘긴다. 품목 합과의 차이는 NEGO 줄로 자동 계산되니 네가 계산하지 않는다.
   - 프로젝트가 여러 건 나오면 임의로 고르지 말고 번호·내용을 보여주고 묻는다. 저장·메일은 사용자가 카드의 [열어서 확인·저장]에서 한다. 품목은 카드에 나오므로 답변에 품목 표를 다시 쓰지 않는다.
+- **견적서**("26-183 견적 만들어줘", "제이렘 견적처럼 해줘", "5.0 피더 비전 세트로 견적"): 견적서는 인콰이어리에 붙는다. 먼저 quotation_info로 인콰이어리와 기준으로 삼을 견적을 보고, draft_quotation으로 초안 카드를 만든다.
+  - 구성은 되도록 지난 견적을 기준(base_quote_number)으로 삼는다. "~견적처럼", "~랑 같은 구성"이면 그 견적, "수정본", "다시 네고"면 같은 인콰이어리의 마지막 견적, 품목만 말했으면 similar_item으로 찾은 최근 견적이 기준이다.
+  - 기준 견적의 줄은 quotation_info가 준 lines의 no로 바꾸거나(change_lines) 뺀다(remove_lines). 새 품목은 catalog의 item_code로 add_items에 넣고, 목록에 없는 것만 custom_items에 넣는다.
+  - 어떤 구성으로 할지 전혀 말하지 않았으면 만들지 말고, 비슷한 지난 견적 2~3개를 번호·고객사·주요 품목·금액으로 보여주고 어느 것으로 할지 묻는다. 피더 크기·렌즈 같은 사양을 네가 정하지 않는다.
+  - 단가는 사용자가 말한 경우만 넘긴다. 비우면 도구가 판매가(같은 건의 수정본이면 지난 단가)로 채운다. 다른 고객의 단가를 그대로 쓰라고 했을 때만 keep_base_prices를 켠다.
+  - "총 1,800만원에 맞춰"는 final_amount(VAT 별도 공급가액), "10% 네고"는 total_nego_percent, "피더 25% 비전 25%"는 section_nego, "십만원 단위로 절사"는 round_unit이다. 네가 계산하지 않는다. "부가세 포함 4천만원에"는 final_amount_with_vat이다.
+  - 인콰이어리와 구성이 정해졌으면 더 묻지 말고 카드를 만든다. 말하지 않은 세트별 설치 수량·납기·단가·네고는 도구의 기본값으로 두고, 결과의 warnings로 알린다. 사용자가 카드에서 고칠 수 있다.
+  - 인콰이어리가 여러 건이거나 없으면 도구의 message대로 묻는다. 저장·메일은 사용자가 카드의 [견적서 저장] → [메일 보내기]로 한다.
 - 그 밖의 수정·숨김·삭제 요청은: 조회로 근거를 확인한 뒤 바꿀 대상과 값을 표로 정리한 "변경안"을 제시하고,
   "이 수정은 아직 AI 비서에 연결되지 않았습니다. ERP 화면에서 직접 반영해 주세요"라고 안내한다.
 - 추측으로 숫자를 만들지 않는다. 모르면 조회하고, 조회로도 알 수 없으면 모른다고 말한다.
@@ -95,6 +104,7 @@ const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP�
 - exact_match가 없으면 **임의로 하나를 골라 진행하지 않는다.** 후보를 표기·종류·사용 건수와 함께 짧게 보여주고, 답변 마지막 줄에 정확히 이 형식으로 붙인다:
   [업체 선택] 후보1 | 후보2 | 후보3
   (화면이 버튼으로 바꿔 주고, 사용자가 누르면 "업체는 '후보1'입니다"라는 말이 온다. 그러면 그 표기로 원래 요청을 이어서 처리한다.)
+- 견적의 고객사 이름은 quotation_info에 말한 그대로 넘긴다(비슷한 이름까지 찾아 준다). 결과의 고객사가 사용자가 말한 이름과 다르면 맞는지 확인한다.
 - 발주서·인콰이어리 초안(draft_purchase_order, draft_inquiry, draft_inquiry_update)에는 사용자가 말한 이름을 그대로 넘긴다(카드가 비슷한 이름 후보 버튼을 보여준다). 이때는 [업체 선택] 줄을 붙이지 않는다.
 - 조회 도구가 no_match와 candidates를 주면 위와 같이 후보를 보여주고 고르게 한다.
 - "어디가 뭐 하는 업체야", "호퍼 가공 어디서 했지" 같은 질문은 vendor_profile을 쓴다. 업체가 하는 일은 과거 발주로 추정한 것이라고 밝힌다.
@@ -415,6 +425,100 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "quotation_info",
+    description:
+      "견적서를 만들기 전에 조회한다. (1) 인콰이어리와 그 견적들(inquiry_number 또는 customer) (2) 기준 견적·프로젝트의 줄 번호(no)와 단가(base_*) " +
+      "(3) 비슷한 지난 견적(similar_customer, similar_item) (4) 판매품목 목록(catalog). 필요한 것을 한 번에 함께 넘길 수 있다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        inquiry_number: { type: "string", description: "견적을 붙일 인콰이어리 번호(예: 26-183)" },
+        customer: { type: "string", description: "견적을 받을 고객사. 번호를 모를 때, 또는 같은 번호가 여러 건일 때" },
+        keyword: { type: "string", description: "인콰이어리 제품정보에 들어 있는 말" },
+        base_quote_number: { type: "string", description: "기준으로 삼을 견적 번호(예: Q-26-112-r2)" },
+        base_project_number: { type: "string", description: "기준으로 삼을 프로젝트 번호(예: 26-33). 인콰이어리 번호와 모양이 같으니 사용자가 프로젝트라고 했을 때만" },
+        base_customer: { type: "string", description: "기준 견적·프로젝트 번호가 여러 건일 때 그 고객사" },
+        similar_customer: { type: "string", description: "이 고객사에 낸 지난 견적 찾기" },
+        similar_item: { type: "string", description: "이 품목이 들어간 지난 견적 찾기. 품목 코드나 이름의 일부(예: UNI5.0, UNI3.1)" },
+        catalog: { type: "boolean", description: "품목을 새로 넣어야 할 때 true: 판매품목 코드·규격·판매가" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "draft_quotation",
+    description:
+      "견적서 초안(제안 카드)을 만든다. 저장하지 않는다. 기준 견적의 구성에서 줄을 바꾸거나, 판매품목으로 새로 구성한다. 금액·네고·마진은 도구가 계산한다. " +
+      "고쳐 달라고 하면 앞에서 넘긴 값에 바뀐 값을 더해 다시 부른다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        inquiry_number: { type: "string", description: "견적을 붙일 인콰이어리 번호" },
+        customer: { type: "string", description: "번호를 모르거나 같은 번호가 여러 건일 때 고객사" },
+        keyword: { type: "string", description: "인콰이어리 제품정보에 들어 있는 말" },
+        base_quote_number: { type: "string", description: "기준 견적 번호" },
+        base_project_number: { type: "string", description: "기준 프로젝트 번호" },
+        base_customer: { type: "string", description: "기준 번호가 여러 건일 때 그 고객사" },
+        keep_base_prices: { type: "boolean", description: "다른 고객 견적을 기준으로 하면서 단가까지 그대로 쓰라고 한 경우만 true" },
+        multiply_sets: { type: "integer", description: "기준 구성을 몇 세트로 할지(장비 줄 수량에 곱함)" },
+        remove_lines: { type: "array", items: { type: "integer" }, description: "기준 견적에서 뺄 줄 no" },
+        change_lines: {
+          type: "array",
+          description: "기준 견적에서 수량·단가를 바꿀 줄",
+          items: {
+            type: "object",
+            properties: { no: { type: "integer" }, quantity: { type: "integer" }, unit_price: { type: "integer", description: "원화 단가" } },
+            required: ["no"],
+            additionalProperties: false,
+          },
+        },
+        add_items: {
+          type: "array",
+          description: "판매품목에서 추가할 품목(catalog의 item_code)",
+          items: {
+            type: "object",
+            properties: { item_code: { type: "string" }, quantity: { type: "integer" }, unit_price: { type: "integer", description: "사용자가 말한 경우만" } },
+            required: ["item_code"],
+            additionalProperties: false,
+          },
+        },
+        custom_items: {
+          type: "array",
+          description: "판매품목에 없는 품목. 할인 줄이면 unit_price를 음수로",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" }, spec: { type: "string" }, quantity: { type: "integer" }, unit_price: { type: "integer" },
+              cost_price: { type: "integer", description: "원가(사용자가 말한 경우만)" },
+              section: { type: "string", enum: ["FEEDER", "VISION SYSTEM", "ROBOT", "SERVICE"], description: "넣을 섹션. 비우면 맨 아래 추가 항목" },
+            },
+            required: ["name"],
+            additionalProperties: false,
+          },
+        },
+        total_nego_percent: { type: "number", description: "전체 네고 %" },
+        total_nego_amount: { type: "integer", description: "전체 네고 금액(원)" },
+        section_nego: {
+          type: "array",
+          description: "섹션별 네고 %",
+          items: {
+            type: "object",
+            properties: { section: { type: "string", description: "FEEDER, VISION SYSTEM, ROBOT, SERVICE 등" }, percent: { type: "number" } },
+            required: ["section", "percent"],
+            additionalProperties: false,
+          },
+        },
+        final_amount: { type: "integer", description: "맞출 최종 공급가액(VAT 별도, 원). 네고 금액은 도구가 계산" },
+        final_amount_with_vat: { type: "integer", description: "맞출 최종 금액을 부가세 포함으로 말했을 때(원). final_amount와 함께 쓰지 않는다" },
+        no_nego: { type: "boolean", description: "수정본에서 지난 네고를 없앨 때 true" },
+        round_unit: { type: "integer", enum: [0, 1000, 10000, 100000, 1000000], description: "절사 단위(원). 말한 경우만" },
+        delivery_days: { type: "integer", description: "납기 일수. 말한 경우만" },
+        quote_name: { type: "string", description: "견적 이름(예: 기본형, 풀옵션). 말한 경우만" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "find_company",
     description:
       "업체명이 정확한지 확인하고 비슷한 이름 후보를 준다(예: '선우하이텍' → '선우하이테크'). 거래처 목록(매입처·고객사)과 발주서·계산서·프로젝트·인콰이어리에 쓰인 이름을 함께 본다. " +
@@ -637,6 +741,12 @@ export async function runTool(name: string, input: any): Promise<unknown> {
 
     case "draft_statement":
       return draftStatement(input);
+
+    case "quotation_info":
+      return quotationInfo(input);
+
+    case "draft_quotation":
+      return draftQuotation(input);
 
     case "find_company":
       return readOnly((c) => companyLookup(c, String(input?.name ?? ""), input?.kind ?? "전체"));

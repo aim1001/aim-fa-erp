@@ -10,6 +10,7 @@ import { queryClient } from "@/lib/queryClient";
 import { PurchaseOrderDraftCard, type PoDraft } from "./assistant-po-card";
 import { InquiryDraftCard, InquiryUpdateCard, type InquiryDraft, type InquiryUpdateDraft } from "./assistant-inquiry-card";
 import { StatementDraftCard, type StatementDraft } from "./assistant-statement-card";
+import { QuotationDraftCard, type QuotationDraft } from "./assistant-quotation-card";
 import {
   ACCEPT,
   LIMITS,
@@ -30,8 +31,8 @@ type Bubble =
   | { role: "assistant"; text: string }
   | { role: "card"; draft: Draft };
 type Mode = "fast" | "precise";
-type Draft = PoDraft | InquiryDraft | InquiryUpdateDraft | StatementDraft;
-const DRAFT_KINDS = ["purchase_order", "inquiry", "inquiry_update", "statement"];
+type Draft = PoDraft | InquiryDraft | InquiryUpdateDraft | StatementDraft | QuotationDraft;
+const DRAFT_KINDS = ["purchase_order", "inquiry", "inquiry_update", "statement", "quotation"];
 type Usage = {
   configured: boolean;
   current: { month: string; calls: number; cost_usd: number };
@@ -73,6 +74,7 @@ function modelLabel(model: string): string {
 const EXAMPLES = [
   "플로우에 방진고무 20개 발주서 만들어줘. 납기 다음 주 금요일",
   "엘로이텍 이지현 님 전화 — 캡 정렬 피더 2대 문의, 1월 말 견적 요청",
+  "26-179 견적 수정본, 1,500만원에 맞춰줘",
   "26-28 거래명세표 만들어줘",
   "미수금 정리해줘",
   "가격이 이상하게 들어간 부품 찾아줘",
@@ -359,7 +361,7 @@ export function AssistantPanel() {
         <SheetHeader className="p-3 border-b space-y-1">
           <div className="flex items-center gap-2 pr-6">
             <SheetTitle className="text-base">AI 비서</SheetTitle>
-            <span className="text-[11px] text-muted-foreground">조회·분석 · 발주서·인콰이어리 초안</span>
+            <span className="text-[11px] text-muted-foreground">조회·분석 · 문서 초안</span>
             <div className="ml-2 flex rounded-md border text-[11px] overflow-hidden" data-testid="toggle-assistant-mode">
               {(["fast", "precise"] as const).map((m) => (
                 <button
@@ -390,7 +392,7 @@ export function AssistantPanel() {
         <div className="flex-1 overflow-y-auto p-3 space-y-3">
           {shown.length === 0 && !busy && (
             <div className="text-sm text-muted-foreground space-y-2">
-              <p>ERP 데이터를 조회·분석하고, 발주서·인콰이어리·거래명세표는 초안 카드로 만들어 드립니다. 저장과 메일 발송은 카드의 버튼을 눌러야만 실행됩니다.</p>
+              <p>ERP 데이터를 조회·분석하고, 발주서·인콰이어리·견적서·거래명세표는 초안 카드로 만들어 드립니다. 저장과 메일 발송은 카드의 버튼을 눌러야만 실행됩니다.</p>
               <p className="text-xs">
                 캡처(Ctrl+V)·PDF·엑셀을 넣고 물어볼 수도 있습니다. 이미지는 자동으로 줄여서 보내며, 한 번에 {LIMITS.perMessage}개, PDF는{" "}
                 {formatBytes(LIMITS.pdfBytes)}까지입니다.
@@ -412,6 +414,8 @@ export function AssistantPanel() {
                 <InquiryUpdateCard key={b.draft.id} draft={b.draft} />
               ) : b.draft.kind === "statement" ? (
                 <StatementDraftCard key={b.draft.id} draft={b.draft} />
+              ) : b.draft.kind === "quotation" ? (
+                <QuotationDraftCard key={b.draft.id} draft={b.draft} />
               ) : (
                 <PurchaseOrderDraftCard key={b.draft.id} draft={b.draft} />
               )
