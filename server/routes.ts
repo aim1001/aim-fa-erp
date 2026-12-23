@@ -3155,7 +3155,10 @@ export async function registerRoutes(
       const pdfDisplayName = `${result.quotation.currency === "USD" ? "Quotation" : "견적서"}_${safeNumber}${safeNamePart}.pdf`;
       res.setHeader("Content-Type", "application/pdf");
       const disposition = req.query.inline === "1" ? "inline" : "attachment";
-      res.setHeader("Content-Disposition", `${disposition}; filename="quotation_${safeNumber}${safeNamePart}.pdf"; filename*=UTF-8''${encodeURIComponent(pdfDisplayName)}`);
+      // HTTP 헤더는 ASCII만 가능 — 한글 견적명이 filename=에 들어가면 setHeader가 예외를 던진다.
+      // 한글 이름은 filename*(RFC 5987)로만 보내고, filename=은 견적번호만 쓴 ASCII 폴백.
+      const asciiNumber = safeNumber.replace(/[^\x20-\x7E]/g, "_");
+      res.setHeader("Content-Disposition", `${disposition}; filename="quotation_${asciiNumber}.pdf"; filename*=UTF-8''${encodeURIComponent(pdfDisplayName)}`);
       res.send(buf);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
