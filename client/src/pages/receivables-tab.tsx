@@ -182,7 +182,8 @@ export function ReceivablesTab() {
       setSelectedIds(new Set());
       toast({
         title: "수금확정 완료",
-        description: `계산서 ${data.updatedInvoices}건, 자금계획 ${data.updatedPayments}건 확정 처리됨`,
+        description: `계산서 ${data.updatedInvoices}건, 자금계획 ${data.updatedPayments}건 확정 처리됨`
+          + (data.skippedPayments > 0 ? ` (중복 수금 기록 ${data.skippedPayments}건은 건너뜀)` : ""),
       });
     },
     onError: (e: any) => toast({ title: "처리 실패", description: e.message, variant: "destructive" }),

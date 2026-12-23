@@ -722,9 +722,10 @@ export default function SalesInvoiceList() {
       queryClient.invalidateQueries({ queryKey: ["/api/projects"] });
       toast({
         title: "중복 정리 완료",
-        description: data.deleted > 0
+        description: (data.deleted > 0
           ? `발행완료된 계산서의 미발행 placeholder ${data.deleted}건 삭제됨`
-          : "정리할 항목이 없습니다",
+          : "정리할 항목이 없습니다")
+          + (data.needsReview > 0 ? ` · ${data.needsReview}건은 양쪽에 완료 수금이 있어 합치지 않았습니다(이중 수금 확인 필요)` : ""),
       });
     },
     onError: (err: Error) => {

@@ -36,6 +36,7 @@ import { registerAssistantRoutes } from "./assistant";
 import { registerStatementRoutes } from "./statements";
 import { registerQuotationDraftRoutes } from "./quotation-create";
 import { planDepositMatches } from "./bank-auto-match";
+import { isDoubleCollection, doubleCollectionMessage, completeIncomeForInvoices } from "./payment-guard";
 
 declare module "express-session" {
   interface SessionData {
@@ -4311,6 +4312,7 @@ export async function registerRoutes(
         ((a.supplyAmount || 0) > 0 && Math.abs((b.supplyAmount || 0) - (a.supplyAmount || 0)) <= (a.supplyAmount || 0) * 0.1);
 
       const toDelete: string[] = [];
+      let needsReview = 0;
 
       for (const invs of Array.from(byProject.values())) {
         for (const cand of invs as any[]) {
@@ -4319,6 +4321,15 @@ export async function registerRoutes(
           const target = (invs as any[]).find((t: any) =>
             t.id !== cand.id && !toDelete.includes(t.id) && rank(t) > rank(cand) && isMatch(cand, t));
           if (!target) continue;
+
+          // 정본이 이미 전액 수금 완료인데 중복 쪽에도 완료 수금이 있으면 같은 입금이 두 번 기록된 것일 수 있다.
+          // 합치면 이중 수금이 되므로 그대로 두고 사람이 확인한다.
+          const doneOn = (invId: string) => allPayments.filter(p => p.salesInvoiceId === invId && p.type === "income" && p.status === "completed");
+          const targetDone = doneOn(target.id).reduce((sum, p) => sum + (p.actualAmount ?? p.amount ?? 0), 0);
+          if (doneOn(cand.id).length > 0 && (target.totalAmount || 0) > 0 && targetDone >= (target.totalAmount || 0)) {
+            needsReview++;
+            continue;
+          }
 
           // 중복(cand)의 입금/은행매칭을 정본(target)으로 이전 후 삭제
           for (const p of allPayments.filter(p => p.salesInvoiceId === cand.id)) {
@@ -4337,7 +4348,7 @@ export async function registerRoutes(
         await storage.deleteSalesInvoice(id);
       }
 
-      res.json({ deleted: toDelete.length });
+      res.json({ deleted: toDelete.length, needsReview });
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -5507,6 +5518,7 @@ export async function registerRoutes(
       const payment = await storage.createPayment(req.body);
       res.json(payment);
     } catch (err: any) {
+      if (isDoubleCollection(err)) return res.status(409).json({ message: doubleCollectionMessage(err) });
       res.status(500).json({ message: err.message });
     }
   });
@@ -5521,6 +5533,7 @@ export async function registerRoutes(
       if (!updated) return res.status(404).json({ message: "not found" });
       res.json(updated);
     } catch (err: any) {
+      if (isDoubleCollection(err)) return res.status(409).json({ message: doubleCollectionMessage(err) });
       res.status(500).json({ message: err.message });
     }
   });
@@ -5543,25 +5556,39 @@ export async function registerRoutes(
 
       const targetPayments = allPayments.filter(p => (ids as string[]).includes(p.id) && p.status !== "completed");
 
-      const results = await Promise.all(
-        targetPayments.map(p => {
-          let actualDate: string | null = p.plannedDate || null;
-          if (p.salesInvoiceId && salesMap.has(p.salesInvoiceId)) {
-            const inv = salesMap.get(p.salesInvoiceId)!;
-            actualDate = inv.writeDate || inv.issueDate || actualDate;
-          } else if (p.purchaseInvoiceId && purchaseMap.has(p.purchaseInvoiceId)) {
-            const inv = purchaseMap.get(p.purchaseInvoiceId)!;
-            actualDate = inv.writeDate || inv.issueDate || actualDate;
-          }
-          return storage.updatePayment(p.id, {
+      // 한 줄씩 차례로 처리한다. 같은 계산서에 중복 기록이 섞여 있으면 DB가 둘째 줄부터 막는다(server/payment-guard.ts).
+      // 프로젝트 수금을 먼저 처리해 그쪽이 남게 한다.
+      targetPayments.sort((a, b) => Number(!a.projectId) - Number(!b.projectId));
+      let updatedCount = 0;
+      let skipped = 0;
+      let blockedMessage = "";
+      for (const p of targetPayments) {
+        let actualDate: string | null = p.plannedDate || null;
+        if (p.salesInvoiceId && salesMap.has(p.salesInvoiceId)) {
+          const inv = salesMap.get(p.salesInvoiceId)!;
+          actualDate = inv.writeDate || inv.issueDate || actualDate;
+        } else if (p.purchaseInvoiceId && purchaseMap.has(p.purchaseInvoiceId)) {
+          const inv = purchaseMap.get(p.purchaseInvoiceId)!;
+          actualDate = inv.writeDate || inv.issueDate || actualDate;
+        }
+        try {
+          const r = await storage.updatePayment(p.id, {
             status: "completed",
             actualDate: actualDate || undefined,
             actualAmount: p.amount || undefined,
           });
-        })
-      );
+          if (r) updatedCount++;
+        } catch (e: any) {
+          if (!isDoubleCollection(e)) throw e;
+          skipped++;
+          blockedMessage = doubleCollectionMessage(e);
+        }
+      }
+      if (updatedCount === 0 && skipped > 0) {
+        return res.status(409).json({ message: blockedMessage });
+      }
 
-      res.json({ updated: results.filter(Boolean).length });
+      res.json({ updated: updatedCount, skipped });
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -5647,6 +5674,7 @@ export async function registerRoutes(
       import("./telegram").then(t => t.notifyPayment("결제완료", updated)).catch(() => {});
       res.json({ message: "입금 처리 완료", payment: updated, remainder: remainderResult });
     } catch (err: any) {
+      if (isDoubleCollection(err)) return res.status(409).json({ message: doubleCollectionMessage(err) });
       res.status(500).json({ message: err.message });
     }
   });
@@ -9358,13 +9386,14 @@ export async function registerRoutes(
         const payment = await storage.getPayment(paymentId);
         if (!payment) return res.status(404).json({ message: "결제 항목을 찾을 수 없습니다" });
         const matchAmount = tx.creditAmount || tx.debitAmount || 0;
-        await storage.updateBankTransaction(txId, { matchStatus: "manual", matchedPaymentId: paymentId });
+        // 수금 기록을 먼저 바꾼다 — 이중 수금으로 막히면 은행 거래 연결도 하지 않는다.
         await storage.updatePayment(paymentId, {
           status: "completed",
           actualDate: tx.txDate || undefined,
           actualAmount: matchAmount || undefined,
           amount: matchAmount || payment.amount || 0,
         });
+        await storage.updateBankTransaction(txId, { matchStatus: "manual", matchedPaymentId: paymentId });
         // 부분매칭: 은행거래액이 결제예정액보다 작으면 잔액을 원래 기한으로 새 예정 건 분리 (잔액 소실 방지)
         const remainder = (payment.amount || 0) - matchAmount;
         if (matchAmount > 0 && remainder > 0) {
@@ -9383,6 +9412,7 @@ export async function registerRoutes(
       }
       res.json({ ok: true });
     } catch (err: any) {
+      if (isDoubleCollection(err)) return res.status(409).json({ message: doubleCollectionMessage(err) });
       res.status(500).json({ message: err.message });
     }
   });
@@ -10227,22 +10257,10 @@ export async function registerRoutes(
       );
       const updatedInvoiceIds = invResult.rows.map((r: any) => r.id);
 
-      let updatedPayments = 0;
-      if (updatedInvoiceIds.length > 0) {
-        const pmtResult = await pool.query(
-          `UPDATE payments SET status = 'completed',
-            actual_date = COALESCE(actual_date, planned_date),
-            actual_amount = COALESCE(actual_amount, amount)
-           WHERE type = 'income'
-             AND status != 'completed'
-             AND sales_invoice_id = ANY($1::varchar[])
-           RETURNING id`,
-          [updatedInvoiceIds]
-        );
-        updatedPayments = pmtResult.rowCount ?? 0;
-      }
+      // 한 줄씩 완료 처리 — 이미 전액 수금된 계산서의 중복 기록은 건너뛴다(이중 수금 차단)
+      const done = await completeIncomeForInvoices(pool, updatedInvoiceIds, { fillActual: true });
 
-      res.json({ updatedInvoices: invResult.rowCount ?? 0, updatedPayments });
+      res.json({ updatedInvoices: invResult.rowCount ?? 0, updatedPayments: done.updated, skippedPayments: done.skipped });
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -10266,22 +10284,12 @@ export async function registerRoutes(
 
       const invoiceIds = invResult.rows.map((r: any) => r.id);
 
-      let updatedPayments = 0;
-      if (invoiceIds.length > 0) {
-        const pmtResult = await pool.query(
-          `UPDATE payments SET status = 'completed'
-           WHERE type = 'income'
-             AND status != 'completed'
-             AND sales_invoice_id = ANY($1::varchar[])
-           RETURNING id`,
-          [invoiceIds]
-        );
-        updatedPayments = pmtResult.rowCount ?? 0;
-      }
+      const done = await completeIncomeForInvoices(pool, invoiceIds, { fillActual: false });
 
       res.json({
         updatedInvoices: invResult.rowCount ?? 0,
-        updatedPayments,
+        updatedPayments: done.updated,
+        skippedPayments: done.skipped,
       });
     } catch (err: any) {
       res.status(500).json({ message: err.message });

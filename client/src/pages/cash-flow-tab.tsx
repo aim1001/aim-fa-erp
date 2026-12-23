@@ -709,7 +709,12 @@ export function CashFlowTab({ year, month, onPrevMonth, onNextMonth, onGoToMonth
     onSuccess: (data) => {
       invalidateCashViews();
       queryClient.invalidateQueries({ queryKey: ["/api/bank-transactions"] });
-      toast({ title: `${data.updated}건 완료 처리됨`, description: "계산서 일자 기준으로 실제일이 설정됐습니다" });
+      toast({
+        title: `${data.updated}건 완료 처리됨`,
+        description: data.skipped > 0
+          ? `${data.skipped}건은 이미 전액 수금된 계산서의 중복 기록이라 건너뛰었습니다. 필요 없으면 지우세요.`
+          : "계산서 일자 기준으로 실제일이 설정됐습니다",
+      });
       setSelectedIds(new Set());
       setBulkDate("");
     },

@@ -39,6 +39,13 @@ AIM FA 사내 ERP (영업·프로젝트·계산서·수금·자금계획). Expre
 - 남은 금액 = 합계 − max(연결된 입금, 완료 수금). 수금기록만 완료이고 은행 근거가 없는 계산서는 후보가 1건일 때만 붙인다.
 - 입금 1건은 계산서 1장에만 연결 가능(`matched_sales_invoice_id` 단일). 계산서 여러 장을 한 번에 낸 입금은 수금기록 연결 + 메모로 처리.
 
+### 이중 수금 차단 (`server/payment-guard.ts`)
+- DB 트리거 `payments_block_double_collection`(함수 `aim_block_double_collection`)가 지킨다. 수금을 완료로 바꾸는 경로가 화면·일괄 처리·은행 연결·직접 SQL 등 9곳이라 경로별 검사로는 빠진다(2026-12 실제 발생: 계산서 5장에 프로젝트 수금 + 계산서 수금이 둘 다 완료).
+- 규칙: 매출계산서의 다른 완료 수금 합이 이미 합계 이상이면, 그 계산서에 완료 수금을 얹는 INSERT/UPDATE를 SQLSTATE `AF001`로 거부. 분할 수금·마지막 입금 초과·완료 기록의 금액/날짜 수정·합계 0 이하 계산서·지출은 통과.
+- 설치: 서버 시작 시 `runAutoMigrations`가 `PAYMENT_GUARD_DDL` 실행(멱등). 끄려면 코드에서 빼고 `DROP TRIGGER payments_block_double_collection ON payments`.
+- 수금을 여러 줄 완료시킬 때는 한 문장 UPDATE 금지 — 중복 한 줄 때문에 전체가 실패한다. `completeIncomeForInvoices()`처럼 한 줄씩(프로젝트 수금 먼저), `isDoubleCollection(err)`면 건너뛴다.
+- 막힌 기록은 '예정'으로 남는다. 자동으로 지우지 않으니 사람이 확인하고 지운다.
+
 ### 세금계산서
 - 엑셀 업로드 중복판정 = 국세청 **승인번호**(엑셀 col 1) → DB `invoiceNumber` 컬럼에 저장. 승인번호 없는 레거시는 `발급일+사업자번호+공급가액` 폴백 후 backfill.
 - 거래처 매칭: 사업자번호 1순위, 상호는 `normalizeCompanyName()`(`shared/company-name.ts`, (주)/㈜/주식회사/(유)/공백 제거). 은행 입금자명 매칭용 `normalizeBankName`(`server/bank-auto-match.ts`)와 혼동 금지.
