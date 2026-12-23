@@ -35,6 +35,7 @@ import { calcExportRevenue } from "@shared/export-revenue";
 import { registerAssistantRoutes } from "./assistant";
 import { registerStatementRoutes } from "./statements";
 import { registerQuotationDraftRoutes } from "./quotation-create";
+import { planDepositMatches } from "./bank-auto-match";
 
 declare module "express-session" {
   interface SessionData {
@@ -9415,61 +9416,49 @@ export async function registerRoutes(
 
   const bankUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
-  // Auto-match helper: match unmatched credit transactions to sales invoices by company name
-  // 업체명 정규화(은행 입금자명 ↔ 계산서 상호 매칭 전용): 주식회사/(주)/(유) 등 제거, 공백 제거, 소문자
-  function normalizeForBankMatch(s: string): string {
-    return s.replace(/주식회사|유한회사|\(주\)|\(유\)|\s/g, "").toLowerCase();
-  }
-
+  // 입금 자동 연결: 미연결 입금 → 매출계산서. 규칙은 server/bank-auto-match.ts (이름 + 날짜 범위 + 남은 금액 정확히 일치).
   async function performAutoMatch(accountId?: string): Promise<number> {
-    const txQuery = accountId
-      ? `SELECT id, counterparty, credit_amount FROM bank_transactions
-         WHERE match_status IN ('unmatched') AND credit_amount > 0 AND counterparty IS NOT NULL AND counterparty != ''
-         AND matched_sales_invoice_id IS NULL AND account_id = $1`
-      : `SELECT id, counterparty, credit_amount FROM bank_transactions
-         WHERE match_status IN ('unmatched') AND credit_amount > 0 AND counterparty IS NOT NULL AND counterparty != ''
-         AND matched_sales_invoice_id IS NULL`;
-    const txResult = accountId
-      ? await pool.query(txQuery, [accountId])
-      : await pool.query(txQuery);
-
+    const txResult = await pool.query(
+      `SELECT id, tx_date, counterparty, credit_amount FROM bank_transactions
+       WHERE match_status = 'unmatched' AND credit_amount > 0 AND counterparty IS NOT NULL AND counterparty != ''
+         AND matched_sales_invoice_id IS NULL AND matched_payment_id IS NULL` + (accountId ? ` AND account_id = $1` : ``),
+      accountId ? [accountId] : []
+    );
     if (txResult.rows.length === 0) return 0;
 
-    // 미수금 계산서 (공급금액 + 세액 포함 total_amount 기준)
-    // 매출계산서 status 도메인은 'pending'(미수)/'paid'(완료) → 완납 아닌 건을 후보로
+    // 발행된 계산서 전부(완납 표시 여부와 무관)와, 이미 연결된 입금 합계(직접 연결 + 수금기록을 거친 연결)·완료 수금 합계
     const invoiceResult = await pool.query(
-      `SELECT id, company_name, total_amount FROM sales_invoices
-       WHERE (status IS NULL OR status != 'paid') AND company_name IS NOT NULL`
+      `SELECT i.id, i.customer_id, i.company_name, i.issue_date, i.total_amount, i.supply_amount,
+         COALESCE((SELECT SUM(b.credit_amount) FROM bank_transactions b
+           WHERE b.matched_sales_invoice_id = i.id
+              OR (b.matched_sales_invoice_id IS NULL AND b.matched_payment_id IN
+                   (SELECT p.id FROM payments p WHERE p.sales_invoice_id = i.id))), 0) AS bank_linked,
+         COALESCE((SELECT SUM(COALESCE(p.actual_amount, p.amount)) FROM payments p
+           WHERE p.sales_invoice_id = i.id AND p.status = 'completed'), 0) AS paid_completed
+       FROM sales_invoices i
+       WHERE i.issue_date IS NOT NULL AND i.company_name IS NOT NULL AND COALESCE(i.total_amount, 0) > 0`
     );
     if (invoiceResult.rows.length === 0) return 0;
 
+    const plan = planDepositMatches(
+      txResult.rows.map((t: any) => ({
+        id: t.id, txDate: t.tx_date, counterparty: t.counterparty, creditAmount: Number(t.credit_amount),
+      })),
+      invoiceResult.rows.map((i: any) => ({
+        id: i.id, customerId: i.customer_id, companyName: i.company_name, issueDate: i.issue_date,
+        totalAmount: Number(i.total_amount), supplyAmount: i.supply_amount == null ? null : Number(i.supply_amount),
+        bankLinked: Number(i.bank_linked), paidCompleted: Number(i.paid_completed),
+      }))
+    );
+
     let matched = 0;
-    for (const tx of txResult.rows) {
-      const cpNorm = normalizeForBankMatch((tx.counterparty as string).trim());
-      const txAmount = Number(tx.credit_amount);
-
-      // 업체명 매칭 후보 추출 (정규화된 이름 포함 여부)
-      const nameCandidates = invoiceResult.rows.filter((inv: any) => {
-        const cnNorm = normalizeForBankMatch((inv.company_name as string).trim());
-        return cnNorm && (cpNorm.includes(cnNorm) || cnNorm.includes(cpNorm));
-      });
-      if (nameCandidates.length === 0) continue;
-
-      // 금액 20% 이내인 후보로 좁힘
-      const amountCandidates = nameCandidates.filter((inv: any) => {
-        const invAmount = Number(inv.total_amount);
-        if (!invAmount) return false;
-        return Math.abs(txAmount - invAmount) / Math.max(txAmount, invAmount) <= 0.2;
-      });
-
-      // 후보가 정확히 1건일 때만 자동 매칭
-      if (amountCandidates.length !== 1) continue;
-
-      await pool.query(
-        `UPDATE bank_transactions SET matched_sales_invoice_id = $1, match_status = 'auto' WHERE id = $2`,
-        [amountCandidates[0].id, tx.id]
+    for (const m of plan) {
+      const r = await pool.query(
+        `UPDATE bank_transactions SET matched_sales_invoice_id = $1, match_status = 'auto'
+         WHERE id = $2 AND match_status = 'unmatched' AND matched_sales_invoice_id IS NULL`,
+        [m.invoiceId, m.txId]
       );
-      matched++;
+      matched += r.rowCount || 0;
     }
     return matched;
   }
@@ -9598,11 +9587,7 @@ export async function registerRoutes(
         if (!cn) continue;
         const credit = Number(t.credit_amount || 0), debit = Number(t.debit_amount || 0);
         if (credit > 0) {
-          const cand = sInv.filter(i => norm(i.companyName) === cn && (i.totalAmount || 0) === credit && !sMatched.has(i.id));
-          if (cand.length === 1) {
-            await pool.query(`UPDATE bank_transactions SET matched_sales_invoice_id=$1, match_status='manual' WHERE id=$2`, [cand[0].id, t.id]);
-            sMatched.add(cand[0].id); creditLinked++;
-          }
+          continue; // 입금은 아래 performAutoMatch()가 처리 (날짜 범위·남은 금액 확인)
         } else if (debit > 0) {
           const cand = pInv.filter(i => norm(i.companyName) === cn && (i.totalAmount || 0) === debit && !pMatched.has(i.id));
           if (cand.length === 1) {
@@ -9611,6 +9596,7 @@ export async function registerRoutes(
           }
         }
       }
+      creditLinked = await performAutoMatch();
       res.json({ creditLinked, debitLinked });
     } catch (err: any) {
       res.status(500).json({ message: err.message });
