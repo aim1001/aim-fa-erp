@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { pgTable, text, varchar, integer, numeric, date, timestamp, boolean, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, integer, numeric, date, timestamp, boolean, uniqueIndex, jsonb } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -663,6 +663,7 @@ export const companySettings = pgTable("company_settings", {
   signatureUrl: text("signature_url"),
   logoData: text("logo_data"),
   signatureData: text("signature_data"),
+  sealData: text("seal_data"), // 거래명세표 도장(data URL)
   bankInfo: text("bank_info"),
   autoCc: text("auto_cc"),
   emailTemplate: text("email_template"),
@@ -910,3 +911,43 @@ export const aiUsageLogs = pgTable("ai_usage_logs", {
   costUsd: numeric("cost_usd", { precision: 12, scale: 6 }).default("0"),
 });
 export type AiUsageLog = typeof aiUsageLogs.$inferSelect;
+
+// 거래명세표 (DB 반영은 server/statement-ddl.ts의 멱등 SQL)
+export const deliveryStatements = pgTable("delivery_statements", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  clientKey: text("client_key"), // 같은 화면에서 두 번 저장되는 것을 막는 키
+  projects: jsonb("projects").notNull(), // [{id, number, amount}] — amount = 이 명세표에서 그 프로젝트 몫
+  customerId: varchar("customer_id"),
+  customerName: text("customer_name").notNull(),
+  customerAddress: text("customer_address"),
+  customerPhone: text("customer_phone"),
+  statementDate: text("statement_date").notNull(),
+  workName: text("work_name"),
+  workNo: text("work_no"),
+  mode: text("mode").notNull().default("items"), // items | stage
+  stage: text("stage"),
+  supplyAmount: integer("supply_amount").notNull(),
+  vatAmount: integer("vat_amount").notNull(),
+  lines: jsonb("lines").notNull(), // 인쇄된 줄 그대로
+  fileName: text("file_name"),
+  onedriveWebUrl: text("onedrive_web_url"),
+  onedriveError: text("onedrive_error"),
+  emailedTo: text("emailed_to"),
+  emailedAt: timestamp("emailed_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+export type DeliveryStatement = typeof deliveryStatements.$inferSelect;
+
+// 이번에 납품한 품목·수량. 남은 수량 = 프로젝트 품목 수량 − 여기 합계
+export const deliveryStatementItems = pgTable("delivery_statement_items", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  statementId: varchar("statement_id").notNull(),
+  projectId: varchar("project_id"),
+  sourceItemId: varchar("source_item_id"), // project_items.id (품목 없는 프로젝트는 quotation_items.id), 직접 입력은 NULL
+  itemName: text("item_name").notNull(),
+  spec: text("spec"),
+  quantity: integer("quantity").notNull(),
+  unitPrice: integer("unit_price").notNull().default(0),
+  display: text("display").notNull().default("show"), // show | hide | omit | bundle
+  sortOrder: integer("sort_order").default(0),
+});

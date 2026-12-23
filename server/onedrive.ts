@@ -653,6 +653,43 @@ export async function uploadFileToFolder(folderId: string, fileName: string, con
   );
 }
 
+// 폴더 안의 하위 폴더를 이름으로 찾고, 없으면 만든다(프로젝트 폴더 이름이 바뀌어도 ID로 찾아간다).
+export async function ensureChildFolder(parentId: string, name: string): Promise<string> {
+  const find = async () =>
+    (await listAllChildren(`/me/drive/items/${parentId}/children`, 'id,name,folder', 'ensureChildFolder.list'))
+      .find((x: any) => x.folder && x.name === name)?.id as string | undefined;
+  const existing = await find();
+  if (existing) return existing;
+  try {
+    const created = await graphCallWithRetry(
+      (token) => graphFetchDirect(`/me/drive/items/${parentId}/children`, token, {
+        method: 'POST',
+        body: { name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' },
+      }),
+      'ensureChildFolder.create'
+    );
+    return created.id;
+  } catch (err: any) {
+    // 그 사이 다른 요청이 만들었으면 다시 찾는다
+    const again = err.statusCode === 409 ? await find() : undefined;
+    if (again) return again;
+    throw err;
+  }
+}
+
+// 같은 이름 파일이 있으면 덮어쓰지 않고 새 이름(… 1.pdf)으로 올린다.
+export async function uploadNewFile(folderId: string, fileName: string, content: Buffer): Promise<{ name: string; webUrl: string | null }> {
+  const item = await graphCallWithRetry(
+    (token) => graphFetchDirect(
+      `/me/drive/items/${folderId}:/${encodeURIComponent(fileName)}:/content?@microsoft.graph.conflictBehavior=rename`,
+      token,
+      { method: 'PUT', body: content }
+    ),
+    'uploadNewFile.put'
+  );
+  return { name: item?.name || fileName, webUrl: item?.webUrl || null };
+}
+
 export async function listFilesByPath(path: string): Promise<OneDriveFile[]> {
   const encodedPath = encodeURIComponent(path).replace(/%2F/g, '/');
   const children = await listAllChildren(`/me/drive/root:/${encodedPath}:/children`, 'id,name,webUrl,size,file', 'listFilesByPath');

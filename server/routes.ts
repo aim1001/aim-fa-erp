@@ -33,6 +33,7 @@ import type { Quotation, QuotationItem } from "@shared/schema";
 import { regenerateExportPlan, nextExportProjectNumber } from "./export-plan";
 import { calcExportRevenue } from "@shared/export-revenue";
 import { registerAssistantRoutes } from "./assistant";
+import { registerStatementRoutes } from "./statements";
 
 declare module "express-session" {
   interface SessionData {
@@ -125,6 +126,8 @@ export async function registerRoutes(
 
   // AI 비서 (조회 전용) — 위 인증 미들웨어 뒤에 등록해야 로그인 필요
   registerAssistantRoutes(app);
+  // 거래명세표 작성·저장·PDF·메일
+  registerStatementRoutes(app);
 
   // 홈페이지 문의는 리드 손실 방지를 위해 관대하게 검증 (필드 누락·이메일 형식오류여도 접수)
   const webInquirySchema = z.object({
@@ -7106,8 +7109,9 @@ export async function registerRoutes(
 
   app.get("/api/company-settings", async (_req, res) => {
     try {
-      const settings = await storage.getCompanySettings();
-      res.json(settings || {});
+      // 도장 원본은 내보내지 않고 있는지만 알린다(이미지는 GET /api/company-settings/seal)
+      const { sealData, ...settings } = (await storage.getCompanySettings()) ?? ({} as any);
+      res.json({ ...settings, hasSeal: !!sealData });
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -7161,7 +7165,8 @@ export async function registerRoutes(
         poCalendarId: poCalendarId === undefined ? undefined : (poCalendarId || null),
         emailSubjectTemplate: emailSubjectTemplate === undefined ? undefined : (emailSubjectTemplate || null),
       });
-      res.json(settings);
+      const { sealData, ...rest } = settings;
+      res.json({ ...rest, hasSeal: !!sealData });
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }

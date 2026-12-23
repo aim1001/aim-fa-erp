@@ -9,6 +9,7 @@ import { pool } from "./db";
 import { readOnly, receivablesReport, unissuedInvoicesReport } from "./assistant-reports";
 import { draftPurchaseOrder } from "./assistant-drafts";
 import { draftInquiry, draftInquiryUpdate } from "./assistant-inquiry-drafts";
+import { draftStatement, statementItems } from "./assistant-statement-drafts";
 import { companyLookup, vendorProfile } from "./company-match";
 import { normalizeCompanyName } from "@shared/company-name";
 
@@ -68,6 +69,13 @@ const SYSTEM_PROMPT = `너는 AIM FA(공장자동화 장비 회사) 사내 ERP�
   - note(메모 이력)에는 사용자가 적은 내용을 날짜·사실 위주로 정리해 넣는다. 사용자가 말하지 않은 사실을 보태지 않는다.
   - 단계(probability): 0 미설정, 1 문의, 2 미팅, 3 사양협의, 4 비딩, 5 발주전. 상태(status): active 진행중, quoted 견적, won 수주, lost 실주. 사용자 말에서 분명할 때만 바꾼다.
   - 날짜("다음 달 말" 등)는 오늘 기준 YYYY-MM-DD로 바꾼다. 저장은 사용자가 카드 버튼으로 한다. 저장됐다고 말하지 않는다.
+- **거래명세표**("보그워너 26-28 거래명세표 만들어줘", "이번엔 5.0 두 세트만 납품"): 먼저 statement_items로 품목 번호(no)와 남은 수량을 보고, draft_statement로 초안 카드를 만든다.
+  - 품목은 이름이 아니라 no로 넘긴다. 같은 이름이 여러 줄이면 규격과 앞뒤 순서(피더·호퍼·카메라가 한 세트)로 고르고, 확실하지 않으면 답변에 어느 줄을 골랐는지 밝힌다.
+  - "~ 두 세트"처럼 세트로 말하면 그 세트에 딸린 줄(호퍼·카메라·렌즈·컨트롤러·소프트웨어·조명·설치)을 모두 넣는다. 수량은 사용자가 품목별로 말한 경우만 적고, 아니면 비운다(남은 수량 전부).
+  - 전부 납품이면 품목 칸을 비운다. 일부만 납품이면 only_items, "~는 나중에"면 later_items, "~는 빼고"면 omit_items, "금액 안 보이게"면 hide_price_items.
+  - "한 줄로 묶어서"는 bundles, "중도금 30% 명세표"는 stage, "두 프로젝트 합쳐서"는 project_numbers에 둘 다 넣는다.
+  - 금액은 VAT 별도 공급가액이며 사용자가 말한 경우만 amount로 넘긴다. 품목 합과의 차이는 NEGO 줄로 자동 계산되니 네가 계산하지 않는다.
+  - 프로젝트가 여러 건 나오면 임의로 고르지 말고 번호·내용을 보여주고 묻는다. 저장·메일은 사용자가 카드의 [열어서 확인·저장]에서 한다. 품목은 카드에 나오므로 답변에 품목 표를 다시 쓰지 않는다.
 - 그 밖의 수정·숨김·삭제 요청은: 조회로 근거를 확인한 뒤 바꿀 대상과 값을 표로 정리한 "변경안"을 제시하고,
   "이 수정은 아직 AI 비서에 연결되지 않았습니다. ERP 화면에서 직접 반영해 주세요"라고 안내한다.
 - 추측으로 숫자를 만들지 않는다. 모르면 조회하고, 조회로도 알 수 없으면 모른다고 말한다.
@@ -333,6 +341,80 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "statement_items",
+    description:
+      "거래명세표를 만들기 전에 프로젝트의 품목 번호(no)·규격·남은 수량·단가, 계약금액, 단계별 금액, 이미 만든 명세표를 조회한다. " +
+      "프로젝트 번호로 찾거나 고객사(+키워드)로 찾는다. 여러 건이면 candidates를 준다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        project_numbers: { type: "array", items: { type: "string" }, description: "프로젝트 번호(예: ['26-28']). 합칠 때는 여러 개" },
+        customer: { type: "string", description: "고객사 이름(번호를 모를 때, 또는 같은 번호가 여러 건일 때)" },
+        keyword: { type: "string", description: "프로젝트 설명에 들어 있는 말" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "draft_statement",
+    description:
+      "거래명세표 초안(제안 카드)을 만든다. 저장하지 않는다. 품목·남은 수량·단가는 ERP에서 가져오고, 이번 금액과 품목 합의 차이는 NEGO 줄로 자동 계산한다. " +
+      "품목은 statement_items가 준 no로 지정한다. 품목 지정을 모두 비우면 남은 품목 전부를 적는다.",
+    input_schema: {
+      type: "object",
+      properties: {
+        project_numbers: { type: "array", items: { type: "string" }, description: "프로젝트 번호. 두 프로젝트를 한 장으로 합칠 때는 둘 다" },
+        customer: { type: "string", description: "같은 번호의 프로젝트가 여러 건일 때 고객사 이름" },
+        date: { type: "string", description: "거래일자 YYYY-MM-DD. 말이 없으면 비움(오늘)" },
+        work_name: { type: "string", description: "공사명(사용자가 말한 경우만)" },
+        work_no: { type: "string", description: "공사 No.(사용자가 말한 경우만)" },
+        amount: { type: "integer", description: "이번 명세표 공급가액(VAT 별도, 원). 사용자가 말한 경우만" },
+        only_items: {
+          type: "array",
+          description: "이번에 납품할 품목만. 나머지는 나중에 납품으로 남는다",
+          items: {
+            type: "object",
+            properties: { no: { type: "integer" }, quantity: { type: "integer", description: "이번 수량. 비우면 남은 수량 전부" } },
+            required: ["no"],
+            additionalProperties: false,
+          },
+        },
+        later_items: { type: "array", items: { type: "integer" }, description: "나중에 납품할 품목 no" },
+        omit_items: { type: "array", items: { type: "integer" }, description: "납품은 했지만 명세표에 적지 않을 품목 no" },
+        hide_price_items: { type: "array", items: { type: "integer" }, description: "단가·금액을 '-'로 숨길 품목 no" },
+        bundles: {
+          type: "array",
+          description: "여러 품목을 한 줄로 묶기",
+          items: {
+            type: "object",
+            properties: {
+              items: { type: "array", items: { type: "integer" }, description: "묶을 품목 no. 비우면 이번에 납품하는 품목 전부" },
+              name: { type: "string", description: "한 줄에 적을 이름" },
+              spec: { type: "string", description: "규격 칸에 적을 말" },
+              quantity: { type: "integer", description: "수량(세트 수). 기본 1" },
+            },
+            required: ["name"],
+            additionalProperties: false,
+          },
+        },
+        extra_items: {
+          type: "array",
+          description: "ERP 품목에 없는 줄을 직접 적을 때",
+          items: {
+            type: "object",
+            properties: { name: { type: "string" }, spec: { type: "string" }, quantity: { type: "integer" }, unit_price: { type: "integer", description: "원화 단가" }, project_number: { type: "string", description: "여러 프로젝트를 합칠 때 이 줄이 속한 프로젝트 번호" } },
+            required: ["name"],
+            additionalProperties: false,
+          },
+        },
+        stage: { type: "string", enum: ["deposit", "mid", "final"], description: "품목 대신 단계 금액으로 적을 때: 계약금 deposit, 중도금 mid, 잔금 final" },
+        stage_item_name: { type: "string", description: "단계 금액일 때 품목 칸에 적을 이름(말했으면)" },
+      },
+      required: ["project_numbers"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "find_company",
     description:
       "업체명이 정확한지 확인하고 비슷한 이름 후보를 준다(예: '선우하이텍' → '선우하이테크'). 거래처 목록(매입처·고객사)과 발주서·계산서·프로젝트·인콰이어리에 쓰인 이름을 함께 본다. " +
@@ -549,6 +631,12 @@ export async function runTool(name: string, input: any): Promise<unknown> {
 
     case "draft_inquiry_update":
       return draftInquiryUpdate(input);
+
+    case "statement_items":
+      return statementItems(input);
+
+    case "draft_statement":
+      return draftStatement(input);
 
     case "find_company":
       return readOnly((c) => companyLookup(c, String(input?.name ?? ""), input?.kind ?? "전체"));

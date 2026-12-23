@@ -22,6 +22,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { OverseasProjectSummary, OverseasStagesPanel } from "@/components/overseas-project-panel";
+import { StatementsTab } from "@/components/statement-editor";
 import { num, fmtUsd } from "@shared/fx";
 
 type EnrichedProject = Project & {
@@ -997,7 +998,7 @@ export function ProjectDetailModal({ projectId, onClose }: { projectId: string; 
       </Tabs>
       ) : (
       <Tabs defaultValue="conditions" className="mt-2">
-        <TabsList className="w-full grid grid-cols-4 h-8">
+        <TabsList className="w-full grid grid-cols-5 h-8">
           <TabsTrigger value="conditions" className="text-xs" data-testid="tab-conditions">
             <Settings className="h-3 w-3 mr-1" />계약조건
           </TabsTrigger>
@@ -1010,6 +1011,9 @@ export function ProjectDetailModal({ projectId, onClose }: { projectId: string; 
           <TabsTrigger value="invoices" className="text-xs" data-testid="tab-invoices">
             <FileText className="h-3 w-3 mr-1" />계산서발행
           </TabsTrigger>
+          <TabsTrigger value="statements" className="text-xs" data-testid="tab-statements">
+            <ReceiptText className="h-3 w-3 mr-1" />거래명세표
+          </TabsTrigger>
         </TabsList>
 
         <TabsContent value="conditions" className="mt-2 space-y-3">
@@ -1018,6 +1022,10 @@ export function ProjectDetailModal({ projectId, onClose }: { projectId: string; 
 
         <TabsContent value="items" className="mt-2">
           <ProjectItemsTab projectId={projectId} />
+        </TabsContent>
+
+        <TabsContent value="statements" className="mt-2">
+          <StatementsTab projectId={projectId} />
         </TabsContent>
 
         <TabsContent value="collection" className="mt-2 space-y-3">

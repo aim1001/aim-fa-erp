@@ -30,6 +30,8 @@ export default function SettingsPage() {
   const { toast } = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const signatureInputRef = useRef<HTMLInputElement>(null);
+  const sealInputRef = useRef<HTMLInputElement>(null);
+  const [sealVersion, setSealVersion] = useState(0);
 
   const { data: settings, isLoading } = useQuery<CompanySettings>({
     queryKey: ["/api/company-settings"],
@@ -229,6 +231,23 @@ export default function SettingsPage() {
     onError: (err: Error) => {
       toast({ title: "업로드 실패", description: err.message, variant: "destructive" });
     },
+  });
+
+  // 거래명세표 도장: 파일이 있으면 등록, 없으면 삭제
+  const sealMutation = useMutation({
+    mutationFn: async (file: File | null) => {
+      const formData = new FormData();
+      if (file) formData.append("seal", file);
+      const res = await fetch("/api/company-settings/seal", { method: file ? "POST" : "DELETE", body: file ? formData : undefined, credentials: "include" });
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.message || "도장 저장 실패");
+      return !!file;
+    },
+    onSuccess: (added) => {
+      setSealVersion((v) => v + 1);
+      queryClient.invalidateQueries({ queryKey: ["/api/company-settings"] });
+      toast({ title: added ? "도장이 등록되었습니다" : "도장이 삭제되었습니다" });
+    },
+    onError: (err: Error) => toast({ title: "도장 저장 실패", description: err.message, variant: "destructive" }),
   });
 
   const removeSignature = useMutation({
@@ -438,6 +457,58 @@ export default function SettingsPage() {
                     <p className="text-xs text-muted-foreground">
                       PNG, JPG (투명 배경 PNG 권장, 최대 5MB)
                     </p>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <Upload className="h-4 w-4" />
+                  거래명세표 도장
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="flex items-center gap-6">
+                  <div className="w-32 h-20 border-2 border-dashed rounded-lg flex items-center justify-center bg-muted/30 overflow-hidden">
+                    {(settings as any)?.hasSeal ? (
+                      <img src={`/api/company-settings/seal?v=${sealVersion}`} alt="회사 도장" className="w-full h-full object-contain p-2" data-testid="img-seal" />
+                    ) : (
+                      <span className="text-xs text-muted-foreground/40">도장 없음</span>
+                    )}
+                  </div>
+                  <div className="space-y-2">
+                    <input
+                      ref={sealInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) sealMutation.mutate(file);
+                        e.target.value = "";
+                      }}
+                      data-testid="input-seal-file"
+                    />
+                    <Button variant="outline" size="sm" onClick={() => sealInputRef.current?.click()} disabled={sealMutation.isPending} data-testid="button-upload-seal">
+                      <Upload className="h-4 w-4 mr-1" />
+                      도장 바꾸기
+                    </Button>
+                    {(settings as any)?.hasSeal && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-destructive"
+                        onClick={() => window.confirm("도장을 삭제할까요? 앞으로 만드는 거래명세표에 도장이 찍히지 않습니다.") && sealMutation.mutate(null)}
+                        disabled={sealMutation.isPending}
+                        data-testid="button-remove-seal"
+                      >
+                        <Trash2 className="h-4 w-4 mr-1" />
+                        도장 삭제
+                      </Button>
+                    )}
+                    <p className="text-xs text-muted-foreground">PNG, JPG (투명 배경 PNG 권장, 최대 2MB)</p>
                   </div>
                 </div>
               </CardContent>

@@ -34,6 +34,8 @@ const BACKUP_TABLES = [
   "bank_transactions",
   "quotations",
   "quotation_items",
+  "delivery_statements",
+  "delivery_statement_items",
   "finance_tasks",
   "monthly_balances",
   "calendar_events",

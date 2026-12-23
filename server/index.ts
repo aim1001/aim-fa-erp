@@ -7,6 +7,7 @@ import { createServer } from "http";
 import { pool } from "./db";
 import { startBackupCron } from "./backup";
 import { startDailyReportCron } from "./daily-report";
+import { STATEMENT_DDL } from "./statement-ddl";
 
 // 자동 DB 마이그레이션 - 새 테이블/컬럼이 없으면 추가
 async function runAutoMigrations() {
@@ -45,6 +46,7 @@ async function runAutoMigrations() {
       note text,
       created_at timestamp DEFAULT now()
     )`,
+    ...STATEMENT_DDL,
   ];
   for (const sql of migrations) {
     try {
